@@ -4,6 +4,7 @@
 #include "RtspBlackhole.h"
 #include "LiveProtocolServer.h"
 #include "LocalMediaFixtures.h"
+#include "ProcessResourceProbe.h"
 #include "VideoWidget.h"
 
 #include <QApplication>
@@ -30,6 +31,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -2766,9 +2768,13 @@ int testWindowLocalRegression(std::string_view mode)
         remainsInQt([&] { return player.getPlaybackSnapshot().state==PlaybackState::Playing; },900ms,"local rate observation stopped playback");
         const double elapsed=std::chrono::duration<double>(Clock::now()-start).count();
         const auto after=player.getPlaybackSnapshot(); const double rate=(after.current_seconds-cursor)/elapsed;
+        // 负向结果也保留起止位置和输出状态，便于区分异步重建的启动瞬态与持续速率错误。
+        std::cout<<"local_rate mode="<<mode<<" selected="<<speed<<" actual="<<rate<<" elapsed="<<elapsed<<
+            " start="<<cursor<<" end="<<after.current_seconds<<" before="<<before.current_seconds<<
+            " request="<<after.request_id<<" attempt="<<after.connection_attempt_id<<" generation="<<after.generation<<
+            " av_ms="<<after.stats.av_diff_ms<<" padding="<<after.stats.audio_buffer_seconds<<" state="<<static_cast<int>(after.state)<<'\n';
         require(rate>speed*.65 && rate<speed*1.35 && after.request_id==initial.request_id &&
             after.connection_attempt_id==initial.connection_attempt_id,"actual local playback rate differs from selected speed");
-        std::cout<<"local_rate mode="<<mode<<" selected="<<speed<<" actual="<<rate<<'\n';
         require(QMetaObject::invokeMethod(&view,"togglePlayPause",Qt::DirectConnection),"local pause after rate observation absent");
     }
     if (video) for (int effect=1; effect<=static_cast<int>(VideoEffect::Count); ++effect) {
@@ -2906,6 +2912,147 @@ int testWindowLiveIntegration(bool low)
     return 0;
 }
 
+// 已确认会话退出后连续取样；比较中位数而非单个快照，私有提交量另交给长跑窗口解释。
+ProcessResourceSample collectStoppedResources(PlayerController& player, const char* phase)
+{
+    std::vector<ProcessResourceSample> samples;
+    const auto end=Clock::now()+1200ms;
+    do {
+        remainsInQt([&]{return !player.getPlaybackSnapshot().is_session_active;},100ms,"resource window regained a playback session");
+        const auto sample=sampleCurrentProcessResources();
+        require(sample.has_value(),"stopped process resource sample failed");samples.push_back(*sample);
+    } while(Clock::now()<end);
+    require(samples.size()>=5,"stopped resource window has too few observations");
+    auto median=[&](auto member){
+        std::vector<std::uint64_t> values;
+        for(const auto& s:samples)values.push_back(s.*member);
+        std::sort(values.begin(),values.end());return values[values.size()/2];
+    };
+    ProcessResourceSample result{Clock::now(),median(&ProcessResourceSample::private_bytes),
+        static_cast<std::uint32_t>(median(&ProcessResourceSample::handles)),
+        static_cast<std::uint32_t>(median(&ProcessResourceSample::threads))};
+    std::cout<<"stopped_resources phase="<<phase<<" samples="<<samples.size()<<" private_bytes="<<result.private_bytes<<
+        " handles="<<result.handles<<" threads="<<result.threads<<'\n';
+    return result;
+}
+
+// 同一窗口反复切源/停止，并让五次真实断流恢复；先暖齐协议/设备，再比较停止窗口的句柄和线程。
+int testManagedControlStress(bool low)
+{
+    if(!hasDefaultRenderEndpoint())return 77;
+    using Access=MainWindowNetworkTestAccess;using Rtsp=RtspBlackhole;
+    const auto preset=low?LivePreset::LowLatency:LivePreset::Stable;
+    Rtsp tcp(Rtsp::StartupMedia::AudioVideo,testRtspAddress(),Rtsp::SetupTransport::Tcp,Rtsp::KeyVideo::Immediate,8,64,true,120s);
+    Rtsp udp(Rtsp::StartupMedia::AudioVideo,testRtspAddress(),Rtsp::SetupTransport::Udp,Rtsp::KeyVideo::Immediate,8,64,true,120s);
+    LiveProtocolServer rtmp(PlaybackProtocol::Rtmp,64,240s),srt(PlaybackProtocol::Srt,64,240s);
+    const LocalMediaFixtures files;
+    const std::vector<PlaybackSource> sources{
+        PlaybackSource::localFile(files.audioVideo().u8string()),PlaybackSource::localFile(files.videoOnly().u8string()),
+        PlaybackSource::localFile(files.audioOnly().u8string()),PlaybackSource::networkLive(tcp.url(),{RtspTransport::Tcp,preset,true}),
+        PlaybackSource::networkLive(udp.url(),{RtspTransport::Udp,preset,true}),PlaybackSource::networkLive(rtmp.url(),{RtspTransport::Tcp,preset,true}),
+        PlaybackSource::networkLive(srt.url(),{RtspTransport::Tcp,preset,true})};
+    TestWindow window;auto& view=*window.view;auto& player=Access::player(view);
+    for(const auto& source:sources)require(Access::append(view,source)>=0,"stress source rejected");
+    Access::chooseVolume(view,10);
+    require(QMetaObject::invokeMethod(&view,"toggleVisualizer",Qt::DirectConnection),"stress spectrum action absent");
+    auto remote_clear=[&]{return tcp.activeRemoteSessions()==0&&udp.activeRemoteSessions()==0&&rtmp.activeConnections()==0&&srt.activeConnections()==0;};
+    std::uint64_t previous=0;std::optional<PlaybackEpoch> old;
+    auto ready=[&](int row,std::uint64_t request,std::uint64_t attempt){
+        const auto s=player.getPlaybackSnapshot();const bool live=row>=3,audio=row!=1,video=row!=2;
+        return s.request_id==request&&s.connection_attempt_id==attempt&&s.state==PlaybackState::Playing&&
+            s.media_info.has_audio==audio&&s.media_info.has_video==video&&(!video||s.has_current_video_output)&&
+            (!audio||s.audio_output)&&(!live||s.network_stats->first_pcm_seconds)&&s.current_seconds>.1;
+    };
+    auto open=[&](int row){
+        const auto at=Clock::now();Access::openRow(view,row);require(Clock::now()-at<100ms,"stress open blocked GUI");
+        const auto request=player.getPlaybackSnapshot().request_id;require(request>previous,"stress open reused request");
+        waitInQt([&]{return ready(row,request,1);},12s,"stress source produced no actual output");
+        const auto current=player.getPlaybackSnapshot();if(old)requireStaleOutputRejected(Access::video(view),*old,snapshotEpoch(current));
+        previous=request;old=snapshotEpoch(current);
+        require(current.source_kind==sources[row].kind()&&std::abs(player.getVolume()-.1f)<.001f&&player.isVisualizerShown(),
+            "stress source lost preferences or kind");
+        if(current.network_stats)require(current.network_stats->reconnect_attempts==0&&current.network_stats->queue_full_events==0,
+            "normal stress source retried or hit Full");
+        return request;
+    };
+    auto stop=[&]{
+        const auto at=Clock::now();player.stopAsync();require(Clock::now()-at<100ms,"stress stop blocked GUI");
+        waitInQt([&]{return !player.getPlaybackSnapshot().is_session_active&&remote_clear();},2s,"stress stop retained worker/remote session");
+    };
+    // 先让每种协议和设备路径至少启动一次；短离屏窗口不覆盖原生 GL 驱动的提交量增长。
+    for(int row=0;row<7;++row)open(row);
+    stop();const auto warm=collectStoppedResources(player,"warm-all-protocols");
+    unsigned int commands=0;
+    // 每次打开均等待新标签的实际输出；停止后再取多点中位数，避免把旧会话收尾算成泄漏。
+    for(int step=0;step<28;++step){
+        open(step%7);++commands;
+        if(step%4==3){
+            stop();++commands;
+            const auto sampled=collectStoppedResources(player,"mixed-stop");
+            require(sampled.handles<=warm.handles+8&&sampled.threads<=warm.threads+2,
+                "mixed control retained growing handles or threads after warm baseline");
+        }
+    }
+    // 断开真实服务端连接，要求用户请求不变、连接提升为 attempt 2；不是直接伪造恢复状态。
+    const std::array<int,5> failures{3,4,5,6,3};
+    unsigned int recoveries=0;
+    for(const int row:failures){
+        const auto request=open(row);
+        if(row==3)tcp.disconnectCurrent();else if(row==4)udp.disconnectCurrent();else if(row==5)rtmp.disconnectCurrent();else srt.disconnectCurrent();
+        waitInQt([&]{const auto s=player.getPlaybackSnapshot();return ready(row,request,2)&&s.network_stats->reconnect_attempts==1;},
+            15s,"stress disconnect did not restore actual output in same request");
+        ++recoveries;old=snapshotEpoch(player.getPlaybackSnapshot());stop();
+    }
+    const auto final=collectStoppedResources(player,"after-five-recoveries");
+    require(commands>=35&&recoveries==5&&final.handles<=warm.handles+8&&final.threads<=warm.threads+2,
+        "control stress count or final handle/thread window failed");
+    closeWindow(window.view,previous,"managed-control-resource-stress");
+    require(remote_clear(),"stress close retained remote session");
+    std::cout<<"managed_control_stress low="<<low<<" mixed_source_stop_commands="<<commands<<" actual_recoveries="<<recoveries<<
+        " final_handle_delta="<<static_cast<int>(final.handles)-static_cast<int>(warm.handles)<<
+        " final_thread_delta="<<static_cast<int>(final.threads)-static_cast<int>(warm.threads)<<" all_workers_joined=1\n";
+    return 0;
+}
+
+// 用已知提交量/句柄校准探针：这验证计数器能观察分配与释放，不是播放器“无泄漏”的证明。
+void testProcessResourceProbe()
+{
+    require(sampleCurrentProcessResources().has_value(), "process resource probe unavailable");
+    const auto baseline=sampleCurrentProcessResources();
+    require(baseline.has_value(),"resource baseline sample failed");
+    const auto before = *baseline;
+    struct Allocations {
+        void* memory = nullptr;
+        std::vector<HANDLE> events;
+        ~Allocations() {
+            for (const auto event : events) CloseHandle(event);
+            if (memory) VirtualFree(memory, 0, MEM_RELEASE);
+        }
+    };
+    constexpr std::size_t bytes = 16 * 1024 * 1024;
+    {
+        Allocations allocated;
+        allocated.events.reserve(64);
+        allocated.memory = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        require(allocated.memory != nullptr, "probe calibration allocation failed");
+        std::memset(allocated.memory, 0x2a, bytes);
+        for (int i = 0; i < 64; ++i) {
+            const auto event = CreateEventW(nullptr, false, false, nullptr);
+            require(event != nullptr, "probe calibration event failed");
+            allocated.events.push_back(event);
+        }
+        const auto during = sampleCurrentProcessResources();
+        require(during && during->private_bytes >= before.private_bytes + bytes &&
+            during->handles == before.handles + 64 && during->threads == before.threads,
+            "resource probe did not observe known committed bytes/handles");
+    }
+    const auto after = sampleCurrentProcessResources();
+    require(after && after->handles == before.handles && after->threads == before.threads &&
+        after->private_bytes <= before.private_bytes + 1024 * 1024,
+        "resource probe or calibration allocations retained handles/memory");
+    std::cout << "process_probe_known_commit_MiB=16 handles=64 released=1 snapshot_handle_excluded=1\n";
+}
+
 void testWidgetEpochs()
 {
     VideoWidget widget;
@@ -2944,6 +3091,10 @@ int main(int argc, char* argv[])
             testPacketEpochs();
             return 0;
         }
+        if (mode == "resource-probe") {
+            testProcessResourceProbe();
+            return 0;
+        }
         if (mode == "window-close-modal") {
             // 离屏用例只运行 Qt 文件对话框，不依赖操作系统的原生模态事件循环。
             QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -2951,6 +3102,7 @@ int main(int argc, char* argv[])
         QApplication app(argc, argv);
         app.setQuitOnLastWindowClosed(false);
         if (mode == "controller-local") testControllerLocal();
+        else if(mode=="managed-stress-stable"||mode=="managed-stress-low")return testManagedControlStress(mode=="managed-stress-low");
         else if (mode.substr(0,17)=="window-local-eof-") return testWindowLocalEof(mode);
         else if (mode.substr(0,13)=="window-local-") return testWindowLocalRegression(mode);
         else if (mode=="window-integration-stable" || mode=="window-integration-low") return testWindowLiveIntegration(mode=="window-integration-low");

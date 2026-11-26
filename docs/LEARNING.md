@@ -881,6 +881,31 @@ MySQL ON 的原构建与项目外全新 OFF 构建均通过，测试窗口使用
 
 ---
 
+### 4.22 资源探针、混合压力与长时窗口（5.3）
+
+`sampleCurrentProcessResources()` 仅在测试代码中同步读取当前 PID，返回按值的时间点、Private Bytes、句柄数和线程数，任一 API 失败返回空值。Private Bytes 取 `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`，是进程的私有提交量，与 working set、GPU 显存和 PacketQueue payload 分别解释，定义见 [Microsoft 内存计数文档](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex)。线程快照的 TH32CS_SNAPTHREAD 包含全系统线程，必须按 th32OwnerProcessID 筛选；快照句柄用 RAII 关闭后再调用 GetProcessHandleCount，避免把探针自己的临时句柄计入。API 依据见 [线程快照](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot) 与 [句柄计数](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesshandlecount)。计数来自相邻的 API 调用，不是一次原子化的全系统快照。
+
+`testProcessResourceProbe()` 在创建 QApplication 前先暖探针，再提交并触及 16 MiB 内存、创建 64 个事件，要求 Private Bytes 至少增加相应提交量、句柄准确增加 64、线程不增加；RAII 释放后句柄/线程恢复，提交量回到允许的分配器余量内。这个校准证明探针能观察已知资源变化，不能据此证明播放器无泄漏。
+
+`collectStoppedResources()` 在已经确认播放会话退出后，以至少五个观测覆盖 1.2 秒窗口，分别取私有提交量、句柄、线程的中位数。窗口期间持续派发 Qt 事件并确认会话不会复活。`testManagedControlStress()` 先暖齐七种文件/网络播放项及音频、频谱路径，停止后取基线；之后 28 次实际打开、每四次一次停止，合计 35 次切源/停止。再通过测试服务真实断开 RTSP TCP 两次、UDP/RTMP/SRT 各一次，要求同用户请求的 attempt 2 恢复 PCM/视频，随后停止。稳定和低延迟分别执行；停止中位数相对暖基线最多增加 8 个句柄、2 个线程，捕捉重复累积而保留少量系统池波动的余量。私有提交量同时记录但不简单套用队列限额，也不以两个端点宣称无泄漏。
+
+测试服务和播放器处于同一 CTest 进程，其监听线程也计入资源基线；原生耐久另将播放器、MediaMTX 和推流器放在独立进程，明确只对播放器 PID 采样。播放器未增加资源采样线程或播放锁，窗口命令仍经 snapshot_mutex_ 串行化，I/O 原子取消、队列 abort/唤醒与退避取消复用已有链路。supervisor 在锁外 join worker，WASAPI 在音频线程析构，随后关闭输入；压力用例等待本地 worker 与真实远端会话都退出，最终关窗。临时素材在窗口析构后才由独占目录回收，探针快照、校准事件及 VirtualAlloc 块均有独立 RAII 归属。
+
+长时核验使用用户样片按 1.00 倍速循环复制发布到本机隔离的 MediaMTX。三组并行调度中，每个案例都有独立服务和推流，自己的重启不打断其他组：稳定 TCP 30 分钟；低延迟 TCP、稳定/低延迟 UDP 各 10 分钟；RTMP/SRT 两预设各 5 分钟。连续段后各执行一次真实服务重启、35 秒健康输出及停止窗口，稳定 TCP 还执行五批混合控制与批后资源采样。短冒烟只校验驱动流程，不计入耐久时长。测试进程用作用域内执行状态请求防止系统自动休眠，退出恢复；未修改全局电源配置。
+
+原生窗口避免抢焦点；每秒同步读取按值播放快照、资源及 GL framebuffer 哈希，记录探针耗时，读回不持播放锁。FPS 字段仍是提交帧率，framebuffer 证据不等于合成器或屏幕呈现频率。长跑将软件音量置零以免持续出声，仍经过实际解码和 WASAPI 写入/设备容量路径；有声样片与频谱像素已由 5.2 验证。CSV 分开记录暖停止、正常、恢复、混合控制和最终停止；正常段前 120 秒按预先约定排除出稳态趋势，并同时保留全段数据、分钟中位数、首尾窗口、斜率、句柄/线程及队列峰值。正斜率也可能由有限台阶造成，必须结合后段和停止窗口判断，不能单靠线性拟合命名泄漏；跨机弱网与同机长稳分别取证。
+
+规定的八组连续段及各自一次真实服务重启均通过；正常段未出现 Full 或自动重试，稳定 TCP 的 30 分钟跨越原样片循环仍正常。RTMP 稳定模式最初五分钟的私有提交量包含台阶，额外独立延长至 15 分钟后，排除前两分钟的拟合斜率为 +0.281 MiB/分钟，末三分钟中位数约 289.09/289.26/289.39 MiB；该有限观察不能外推无限期无泄漏。稳定 TCP 连续段相应斜率约 +0.029 MiB/分钟；各进程绝对提交量不用于比较协议开销。混合控制后的停止提交量确实持续增长，资源项未通过；窗口与结论见 SUMMARY 3.36。
+
+
+原生图形资源是本次明确未通过项：独立 20 批、100 次混合操作的停止提交量从约 262 MiB 增至 450 MiB，空闲一分钟不回落。关闭 COM 音频枚举或频繁 GL 读回后仍复现；单独取消特效/频谱切换以及额外 glFinish 也没有消除。真正无 GL 对照的五批停止约 73～75 MiB，因而不能把增长直接归于网络包队列、音频输出或某一个特效。第一版隐藏窗口仍调用 QWidget::grab，截图间接触发 GL 初始化，不能当成无 GL 对照；修正版去掉截图、强制读回和对话框，另核对初始化日志为零。
+
+项目外通过 [HeapSummary](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsummary) 对比堆内已分配/已提交量；已分配量约 54 MiB 平稳。再以 [VirtualQueryEx](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex) 只读记录页状态，发现同一约 1 GiB 预留区域在相邻两批新增提交约 7.5 MiB，不能混淆预留和实际提交。自有子进程的调试器断点抓到提交经过 nvoglv64.dll → VirtualAlloc → NtAllocateVirtualMemory；部分栈的上游还有 Qt QBackingStore/rhiFlush → glTexImage2D。已观察到图形分配链路，但尚未将全部增长页面逐项关联到具体分配/释放，也不足以区分 Qt 图形对象生命周期与驱动保留策略。原生 GL 报 NVIDIA 621.01，不能外推所有显卡/驱动。播放器参数与驱动未据此更改，此项保留为资源验收阻碍。短离屏压力通过不代表原生 GPU 路径通过。
+
+首轮全量回归出现一次本地双轨倍速断言失败，当时失败速率尚未打印。日志已移到断言前，补齐起止位置、单调耗时、请求/连接/代次及音频状态；没有放宽阈值或修改播放实现。单项连续 20 轮、三类媒体各 20 轮并行重复均通过，随后全量 171 项复跑通过。原失败仍保留且原因未定位，不将复跑通过描述为已修复。
+
+---
+
 ## 5. OpenGL视频渲染
 
 ### 5.1 渲染管线

@@ -293,6 +293,7 @@ if(BUILD_TESTING)
         tests/RtspBlackhole.cpp
         tests/LiveProtocolServer.cpp
         tests/LocalMediaFixtures.cpp
+        tests/ProcessResourceProbe.cpp
         ${MEDIASTUDIO_PLAYBACK_SOURCES}
         ${MEDIASTUDIO_SESSION_SOURCES}
         src/MainWindow.cpp
@@ -316,10 +317,10 @@ if(BUILD_TESTING)
     target_compile_definitions(MediaStudioSessionTests PRIVATE MEDIASTUDIO_ENABLE_MYSQL=0)
     if(WIN32)
         target_compile_definitions(MediaStudioSessionTests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-        target_link_libraries(MediaStudioSessionTests PRIVATE ole32 uuid winmm ws2_32 iphlpapi)
+        target_link_libraries(MediaStudioSessionTests PRIVATE ole32 uuid winmm ws2_32 iphlpapi psapi)
     endif()
 
-    foreach(test_case IN ITEMS controller-local controller-supersede controller-blocked-read packet-epochs widget-epochs
+    foreach(test_case IN ITEMS controller-local controller-supersede controller-blocked-read packet-epochs widget-epochs resource-probe
                           window-close-open window-close-probe window-close-read window-stop-reopen window-close-transcode
                           window-close-modal window-mixed-rtsp live-start-av-tcp live-start-av-udp
                           live-start-av-low-tcp live-start-av-low-udp
@@ -356,7 +357,8 @@ if(BUILD_TESTING)
                           window-protocol-rtmp window-protocol-srt
                           window-local-av window-local-audio window-local-video
                           window-local-eof-av window-local-eof-audio window-local-eof-video
-                          window-integration-stable window-integration-low)
+                          window-integration-stable window-integration-low
+                          managed-stress-stable managed-stress-low)
         set(test_name MediaStudio.Session.${test_case})
         add_test(NAME ${test_name} COMMAND MediaStudioSessionTests ${test_case})
         set_tests_properties(${test_name} PROPERTIES
@@ -365,6 +367,10 @@ if(BUILD_TESTING)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         )
         # 无默认音频端点的机器不能真实提交 PCM；其他错误保持测试失败。
+        if(test_case MATCHES "^managed-stress-")
+            set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+                FAIL_REGULAR_EXPRESSION "MediaStudioSecret[0-9A-Za-z]+")
+        endif()
         if(test_case MATCHES "^window-local-" OR test_case MATCHES "^window-integration-")
             set_tests_properties(${test_name} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 65
                 FAIL_REGULAR_EXPRESSION "MediaStudioSecret[0-9A-Za-z]+")
