@@ -20,6 +20,8 @@ CMakeCache.txt
 cmake_install.cmake
 compile_commands.json
 CMakeUserPresets.json
+*.nvidia-opengl-backup.json
+*.exe.nvidia-opengl-*.marker
 x64/
 Debug/
 Release/
@@ -47,6 +49,7 @@ qrc_*.cpp
 *.tlog
 
 # Temporary files
+__pycache__/
 *.tmp
 *.temp
 ~$

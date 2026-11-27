@@ -401,7 +401,30 @@ ctest --test-dir build/mingw-release-local -R 'resource-probe|managed-stress-' -
 
 `resource-probe` 用已知分配验证计数；两个 `managed-stress` 用例分别验证稳定/低延迟的 35 次切源/停止和五次实际断流恢复。需要实际默认播放端点的用例，在没有设备时返回跳过；有设备时的输出错误仍是失败。
 
-资源分析区分 Private Bytes（进程私有提交量）、线程、句柄和队列 payload；停止后不能要求整个进程提交量等于零，也不能只比较两个内存快照。5.3 已分别完成稳定 RTSP/TCP 30 分钟、其余 RTSP 组合各 10 分钟、RTMP/SRT 两预设各 5 分钟的原样片持续输出及服务恢复，另延长 RTMP 稳定模式至 15 分钟。测试采用隔离的本机回环服务，不能替代 5.2 的跨机弱网，也不能据此保证任意服务器/编码或无限时长；原生混合控制复现本机 NVIDIA OpenGL 路径的持续私有提交增长，资源项尚未通过；停止趋势、分配路径与已知现象见 SUMMARY 3.36。
+资源分析区分 Private Bytes（进程私有提交量）、线程、句柄和队列 payload；停止后不能要求整个进程提交量等于零，也不能只比较两个内存快照。5.3 使用隔离的本机回环服务验证稳定 RTSP/TCP 30 分钟、其余 RTSP 组合各 10 分钟、RTMP/SRT 两预设各 5 分钟的原样片持续输出及服务恢复；这不能替代 5.2 的跨机弱网，也不能保证任意服务器/编码或无限时长。2026-11-26 记录的控制压力内存增长已在本机 NVIDIA 621.01 的 OpenGL 线程初始化路径独立复现，处理方式和复测窗口见下文及 SUMMARY 3.36。
+
+本机兼容处理：退出目标播放器后，在项目目录用 **64 位 Python 3** 执行以下命令。工具只使用标准库，是一次性的维护工具，播放器构建和正常运行不依赖 Python；没有 NVIDIA 驱动的机器不需要运行。
+
+```powershell
+# 查看实际适用的程序配置：value 0=自动，1=开启，2=关闭。
+python tools/nvidia_opengl_compat.py status --exe build/mingw-release-local/MediaStudio.exe
+# 先备份原值，再为该程序关闭驱动的 OpenGL 线程优化；之后重新启动播放器。
+python tools/nvidia_opengl_compat.py apply --exe build/mingw-release-local/MediaStudio.exe
+# 撤销本工具的兼容项并恢复原来的覆盖/继承关系；之后重新启动播放器。
+python tools/nvidia_opengl_compat.py restore --exe build/mingw-release-local/MediaStudio.exe
+```
+
+这关闭的是 NVIDIA 驱动的线程提交优化，GPU 仍用于绘制，FFmpeg 解码线程和播放器工作线程照常使用。保持现有驱动版本，不改变全局配置。新建配置同时匹配 EXE 文件名和其目录内的独占标记，另一目录中的同名 EXE 不匹配；如果该 EXE 已有仅包含一个应用的程序配置，就保留它的原绑定规则和其他设置。遇到共享/全局配置时拒绝修改，由用户在 NVIDIA 控制面板处理，不强行拆分配置。
+
+默认原值文件为 EXE 旁的 `MediaStudio.nvidia-opengl-backup.json`，新建配置另有 `MediaStudio.exe.nvidia-opengl-<唯一编号>.marker`。它们是本机状态，不提交 Git；备份也可通过 `--backup <独立的.json路径>` 指定。重复 apply 不覆盖尚未恢复的原始备份。restore 只撤销本工具的一项覆盖；用户后来改过线程优化、配置已共享/扩展或标记归属改变时，工具会保留备份并拒绝覆盖新设置。
+
+保留备份和标记，清理构建目录或移动 EXE **之前先 restore**；新位置需要重新 apply。若 EXE 已被清理，仍可用原绝对路径及保存的 `--backup` 执行 restore；标记丢失也能按备份归属清理本工具创建的配置。Git 回退不会自动恢复 NVIDIA 配置，如需整项回退，应先 restore，再回退代码。驱动升级/重置后应重新检查 status。该方案只针对已实测的本机驱动现象，不代表已经修复厂商驱动二进制或验证所有显卡。
+
+工具保护逻辑可独立运行，不需要显卡或改动驱动配置：
+
+```powershell
+python -B tests/test_nvidia_opengl_compat.py -v
+```
 
 ---
 
