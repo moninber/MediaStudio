@@ -25,22 +25,22 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，当前采用 **Q
 └─────────────┴──────────────┴───────────────────────────────┘
 ```
 
-### 1.2 线程模型（第三步多线程重构）
+### 1.2 当前线程模型
 
 | 线程 | 职责 | 关键组件 |
 |------|------|---------|
 | Qt主线程 | GUI渲染、OpenGL绘制、用户输入 | QApplication事件循环 |
-| demux/control 线程 | 读包分发、seek/变速处理、队列流控、运行时统计 | PlayerController::playbackThread() 主循环 |
+| supervisor/demux 线程 | 串行打开/探测/读包/seek/关闭、恢复调度、回收 worker | PlayerController::supervisorLoop() |
 | 音频工作线程 | 解码音频、WASAPI播放、音频主时钟 | std::thread + audio_packets_ + AudioOutput |
-| 视频工作线程 | 解码视频、音视频同步、OpenGL渲染 | std::thread + video_packets_ + VideoWidget |
-| 异步加载线程 | 文件打开、解码器初始化 | std::thread(detach) |
+| 视频工作线程 | 解码、同步、提交带标签的帧；GL 绘制由 GUI 完成 | std::thread + video_packets_ + VideoWidget |
+| 转码任务线程 | 可取消转码，关窗前回收 | MainWindow 管理的可 join 任务 |
 
 **关键设计**：
 - **三线程播放架构**：demux/control 线程读包分发，音频/视频线程并行解码
-- **generation 机制（车次号）**：seek/变速时换车次，旧车次的包被丢弃
+- **完整输出标签**：request / connection_attempt / generation 分别隔离新请求、自动恢复及本地刷新
 - **音频主时钟**：WASAPI 播放进度作为时间基准，视频根据音频时钟同步
 - **PacketQueue**：线程安全的 AVPacket 队列，支持阻塞等待和终止标志
-- **运行时统计**：状态栏实时显示渲染 FPS、解码 FPS、A/V diff、丢帧数、队列长度和音频缓冲
+- **运行时统计**：提交/解码 FPS、A/V diff、队列与 padding、接收秒窗和恢复状态；提交 FPS 不等于屏幕呈现率
 
 ## 二、技术栈
 
@@ -623,7 +623,7 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，当前采用 **Q
 
 ### 3.36 长时资源趋势与混合控制压力（5.3）
 
-2026-11-26 首轮耐久/压力核验发现本机图形路径持续提交增长，资源项未通过，本地基线提交 `5fd39c4`。2026-11-27 继续定位到 NVIDIA 621.01 的 OpenGL 线程初始化路径，并增加可恢复的单程序兼容配置工具，保持原驱动；处理后复测记录列在本节后半部分。5.3 尚待用户验收，按要求暂不推送，也未进入 5.4。以下首轮负向数据保留，不能用最终通过数覆盖原问题。
+2026-11-26 首轮耐久/压力核验发现本机图形路径持续提交增长，资源项未通过，本地基线提交 `5fd39c4`。2026-11-27 继续定位到 NVIDIA 621.01 的 OpenGL 线程初始化路径，并增加可恢复的单程序兼容配置工具，保持原驱动；处理后复测记录列在本节后半部分。5.3 已于 2026-11-30 由用户确认，2026-12-03 推送至 GitHub 工作分支 `codex/network-streaming`（`318ec6d`）。以下首轮负向数据保留，不能用最终通过数覆盖原问题。
 
 - 播放实现沿用 5.2。新增当前 PID 资源探针、已知 16 MiB/64 事件分配释放校准、稳定/低延迟混合压力，共三项自动回归。探针先关闭线程快照再计句柄，失败返回空值；无新增采样线程或播放锁。
 - 两预设压力各完成 35 次真实切源/停止及五次同请求自动恢复。最终停止窗口相对暖基线，稳定模式句柄 +4/线程 -1，低延迟句柄 +6/线程 +2；远端退出和 worker join 有断言。用例采用小素材、离屏窗口，其通过不能覆盖原生图形提交增长。
@@ -677,12 +677,25 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，当前采用 **Q
 | SRT 稳定 | 5 分钟 | 217.46 | -1.566 | 185.64 |
 | SRT 低延迟 | 5 分钟 | 218.72 | -1.165 | 185.11 |
 
-- 各案例使用自己的进程窗口，不据此比较协议开销。八组最终停止句柄较暖窗口减少 21～26 个，线程减少 9～10 个，包队列、活动声卡、远端读者及自有服务/推流/测试进程全部归零，worker join 有实际断言；压力对照也分别完成资源退出。资源增长阻碍在本机程序兼容项下解除，5.3 待用户验收，不宣布所有环境/无限期无泄漏。
+- 各案例使用自己的进程窗口，不据此比较协议开销。八组最终停止句柄较暖窗口减少 21～26 个，线程减少 9～10 个，包队列、活动声卡、远端读者及自有服务/推流/测试进程全部归零，worker join 有实际断言；压力对照也分别完成资源退出。资源增长阻碍在本机程序兼容项下解除，5.3 已由用户验收，不宣布所有环境/无限期无泄漏。
 - 第一轮处理后复测在对话中断时有多个原生窗口退出，正常段断言报错，整轮结果未生成；追加 20 批对照也在完成八批后的下一批文件阶段中断。这些不计入完整通过数，原日志保留。之后在 `5.3-fix-20261127-r2` 重新运行规定八组及 20 批对照，另在 `5.3-fix-20261127-r2-control40` 运行 40 批对照；不降低阈值或缩短连续时长。
 - 最终工具版本重新通过 9 组实际驱动保护核验。临时原生测试配置已 restore；按备份逐个查询 23 个已知配置名，仅当前构建目录的 MediaStudio.exe 独占兼容项保留，全局线程优化仍为原始自动值，另一目录同名副本及测试程序均无专属配置；全部自有原生/服务/推流进程已退出。
 - 处理后诊断及第一轮完整 100 次操作证据在项目外 `E:\Learn\demos\network-player-validation\5.3-fix-20261127`，重跑与延长对照在上述相邻目录。本机配置备份/标记、DLL、EXE、SDK 源码及日志不提交。当前构建目录的 MediaStudio.exe 已应用独占兼容项；Git 回退不自动恢复驱动配置，应先 restore 再回退代码。未更新驱动或启动 VM；文档仅复用既有三份，第七部分保持不变。
 
-## 四、代码量统计与项目规模
+### 3.37 直播阶段交付与点播基线（5.4）
+
+2026-12-03 整理阶段 0～5 的直播交付；5.3 已确认并推送，5.4 本地待验收，未经确认不推送，不进入 6.1。当前产品能力为本地 V1 与 RTSP 完整直播、RTMP/SRT 基础适配；HTTP/HTTPS 单文件点播仍留后续实现，不把类型契约或运行库协议列表算成已交付能力。
+
+- README 补齐直播入口、协议/模式范围、混合列表、有限恢复、验证边界和 NVIDIA 程序兼容项；公共构建示例使用可替换的 SDK 路径，明确匹配 Qt 的 MinGW 工具链。
+- USAGE 汇总当前 171 项测试的覆盖与设备跳过规则，补齐公共配置参数、直播/本地操作差异、已有验证和保留限制。LEARNING 按源码更新 supervisor、命令/快照锁、codec 锁、三层标签、GUI 关窗和所属线程资源释放，替换已移除的 loadFile/detached/递归锁示例；数据库说明对齐现有可选 MariaDB C API，未修改数据库或 SQL 实现。
+- 长期证据继续按原编号保留：4.4 的两预设对照与跨机定向弱网，5.1 的协议/选项及真实音画，5.2 的七源混合列表、本地控制与跨机弱网整合，5.3 的规定耐久、压力、资源增长负向基线及目录限定规避。单次日志不另建报告，原始目录在 `E:\Learn\demos\network-player-validation`。
+- 已知边界：一次 UDP 同步现象和一次本地倍速断言失败尚未定位；首种辅助时标流曾触发低延迟起播 Full；严格尾音完整性保留给改造编号 6.4。NVIDIA 621.01 的规避是需显式配置的本机程序兼容项，迁移/回退前先 restore；有限窗口通过不代表所有设备/流/服务器或任意时长均无泄漏。
+- 项目外 MySQL OFF Release 于 2026-11-30 从空目录配置并完成 73/73 构建步骤及运行库部署；2026-12-03 核对同一 `318ec6d` 源码的 OFF 构建和现有 ON 构建均无待构建项。OFF 构建全量 CTest 171/171 通过、无跳过，503.41 秒；未修改算法、阈值或夹具来换取通过。
+- 部署产物在子进程中仅保留 EXE 目录及 Windows 系统 PATH，清除 Qt 开发插件路径；用户样片派生的静音音轨短片打开成功，目标 PID 的 WASAPI 会话活跃，Qt/FFmpeg/GLEW 等所需模块来自部署目录。通过 WM_CLOSE 走产品关窗链路，退出码 0、活动声卡归零、自有播放器退出；这是启动/依赖/释放核验，不替代已有完整音画和耐久证据。
+- 临时构建保留在 `5.4-20261130`，本轮 JUnit、模块清单、启动/退出和配置核对在 `5.4-20261203`；未启动 VM、外部推流服务或修改弱网规则，不清理用户其他任务。
+- 5.4 只修改 README 和现有三份文档。源码、测试阈值、预设数值、生命周期与恢复算法保持原样；不修改本机预设、Codex 配置或 `.env`，SUMMARY 第七部分保持原内容。
+
+## 四、代码量统计与项目规模（早期 V1 记录）
 
 | 统计口径 | 数值 | 备注 |
 |---------|------|------|
@@ -696,11 +709,11 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，当前采用 **Q
 核心播放链路（按调用顺序）：
 1. main.cpp              → 程序入口，初始化 QApplication + MainWindow
 2. MainWindow.cpp/h      → Qt GUI，事件处理，播放列表，所有用户交互入口
-3. PlayerController.cpp/h → 播放控制枢纽：三线程架构、generation 机制、音频主时钟
+3. PlayerController.cpp/h → 请求命令、supervisor、三层标签、有限恢复、音频主时钟
 4. PacketQueue.cpp/h      → 线程安全队列：push/pop/abort/finish
-5. MediaDecoder.cpp/h    → FFmpeg 解码：readPacket/decodeAudioPacket/decodeVideoPacket
-6. AudioOutput.cpp/h     → WASAPI 音频输出：init/play/getPlayedSeconds/reset
-7. VideoWidget.cpp/h     → QOpenGLWidget：帧缓冲区、定时刷新、clearFrame
+5. MediaDecoder.cpp/h    → 打开/读包/关闭与按轨解码：readPacketResult/decodeAudioPacket/decodeVideoPacket
+6. AudioOutput.cpp/h     → 所属音频线程的设备初始化、PCM 提交、sample/reset/cleanup
+7. VideoWidget.cpp/h     → setPlaybackEpoch/setVideoFrame、GUI 定时绘制
 8. VideoRenderer.cpp/h   → OpenGL 渲染：着色器编译、纹理上传、7 种特效
 9. AudioVisualizer.cpp/h → FFT 频谱可视化：Cooley-Tukey、频谱柱状图
 
@@ -708,15 +721,17 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，当前采用 **Q
 10. MediaInfo.h           → 所有结构体定义
 11. MediaDatabase.cpp/h   → MariaDB/MySQL 媒体库（可选功能）
 12. MediaTranscoder.cpp/h → FFmpeg 格式转码（可选功能）
+13. PlaybackSource/MediaIo/LiveRecovery → 源策略、I/O 中断、有限恢复预算
+14. LiveReceiveMonitor/LiveBacklog → 接收秒窗、DTS 观测、持续积压候选
 ```
 
 ## 六、调试与测试建议
 
-1. **打开 FFmpeg 详细日志**：在 `MediaDecoder::open()` 中加入 `av_log_set_level(AV_LOG_DEBUG)`，观察解码器初始化是否有异常。
-2. **添加播放线程 FPS 日志**：在 `playbackThread` 循环中每隔 1 秒打印已渲染帧数，量化卡顿程度。
-3. **检查 AudioOutput 残留**：在 `loadFile` 中 `stop()` 后，确认 `AudioOutput::cleanup()` 是否完整释放了 `IAudioClient` 和缓冲区。
-4. **WASAPI 重新初始化**：尝试在每次 `loadFile` 时完整销毁并重建 `AudioOutput`，排除音频端点状态污染。
-5. **解码器 flush**：在 `MediaDecoder::seek()` 和 `close()` 中增加 `avcodec_flush_buffers()` 调用，确保旧帧不残留。
+1. 先读按值快照的完整标签、state、last_error、输出龄、队列、padding 和恢复预算，区分当前输出与历史静帧。
+2. 通过已注册 CTest 复现对应层的问题，再补充真实样片/GL/声卡或隔离弱网；保留首次失败，不把重跑成功当作根因修复。
+3. 网络 I/O 只由 supervisor 持有，解码/flush 用 codec 锁；join 在快照锁外，WASAPI/COM 在音频线程释放，核对实际调用顺序后再改实现。
+4. 内存采用暖态、正常、恢复、批后停止及最终空闲窗口分析，分别解释 Private Bytes、队列 payload、线程、句柄及驱动缓存，不能只比较两个端点。
+5. 原始证据留项目外验证目录；长期结论复用现有文档。严格尾音、已知 UDP/倍速现象和显卡兼容边界不被新的通过数覆盖。
 
 ## 七、V1 阶段收尾建议
 

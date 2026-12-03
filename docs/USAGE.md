@@ -22,6 +22,7 @@ MediaStudio 是一个基于 C++17 的桌面音视频播放器，采用 Qt 6.11 +
 ### 核心功能
 
 - **视频播放**：支持多种视频格式（MP4, MKV, AVI, FLV 等）
+- **网络直播**：RTSP TCP/UDP、RTMP 客户端/FLV、SRT caller/live/MPEG-TS；稳定/低延迟预设及有限恢复
 - **音频播放**：支持多种音频格式（MP3, AAC, FLAC, WAV 等）
 - **播放控制**：播放/暂停、停止、进度跳转、音量调节、倍速播放（0.25x - 4.0x）
 - **视频特效**：OpenGL 着色器特效（正常、灰度、边缘检测、反色、模糊、亮度/对比度、怀旧）
@@ -147,11 +148,20 @@ MEDIASTUDIO_ENABLE_MYSQL=OFF
 
 ### 4.3 手动 CMake 命令
 
+公共预设不含本机 SDK 路径。以下为 PowerShell 示例，先替换 SDK 路径，并确保 CMake/Ninja 可执行；编译器应与 Qt MinGW 套件及依赖库 ABI 一致，不混入 MSVC 库：
+
 ```powershell
+$qtRoot = 'C:/SDK/Qt/6.11.0/mingw_64'
+$mingwBin = 'C:/SDK/Qt/Tools/mingw1310_64/bin'
+$env:PATH = "$mingwBin;C:/SDK/Qt/Tools/Ninja;$env:PATH"
 cmake --preset mingw-release `
-  -DMEDIASTUDIO_QT_ROOT=<path-to-qt> `
-  -DMEDIASTUDIO_FFMPEG_ROOT=<path-to-ffmpeg> `
-  -DMEDIASTUDIO_GLEW_ROOT=<path-to-glew>
+  "-DCMAKE_C_COMPILER=$mingwBin/gcc.exe" `
+  "-DCMAKE_CXX_COMPILER=$mingwBin/g++.exe" `
+  "-DCMAKE_PREFIX_PATH=$qtRoot" `
+  "-DMEDIASTUDIO_QT_ROOT=$qtRoot" `
+  -DMEDIASTUDIO_FFMPEG_ROOT="C:/SDK/ffmpeg" `
+  -DMEDIASTUDIO_GLEW_ROOT="C:/SDK/glew" `
+  -DBUILD_TESTING=ON
 
 cmake --build --preset mingw-release
 ```
@@ -160,9 +170,9 @@ cmake --build --preset mingw-release
 
 ```powershell
 cmake --preset mingw-debug `
-  -DMEDIASTUDIO_QT_ROOT=<path-to-qt> `
-  -DMEDIASTUDIO_FFMPEG_ROOT=<path-to-ffmpeg> `
-  -DMEDIASTUDIO_GLEW_ROOT=<path-to-glew>
+  -DMEDIASTUDIO_QT_ROOT="C:/SDK/Qt/6.11.0/mingw_64" `
+  -DMEDIASTUDIO_FFMPEG_ROOT="C:/SDK/ffmpeg" `
+  -DMEDIASTUDIO_GLEW_ROOT="C:/SDK/glew"
 
 cmake --build --preset mingw-debug
 ```
@@ -175,7 +185,9 @@ cmake --build --preset mingw-debug
 ctest --test-dir build/mingw-release-local --output-on-failure
 ```
 
-测试使用临时本地音频和回环 RTSP 服务，检查输入策略、快照、读结果及阻塞读取的取消和超时。无需启动虚拟机或准备视频素材；只构建播放器时可用 `-DBUILD_TESTING=OFF` 关闭测试目标。
+当前注册 171 项 CTest，覆盖源契约、FFmpeg 实际选项、RTSP/RTMP/SRT 回环服务、快照标签、队列所有权与限界、有限恢复、积压、本地控制/EOF、混合列表、取消和关窗，以及资源/压力探针。测试自动生成临时素材，不依赖虚拟机或用户样片。Qt 用例默认离屏；需要实际 WASAPI 端点的用例无设备时返回跳过，有设备时输出错误仍为失败。完整用户样片、真实 GL/声卡、跨机弱网与耐久证据按 6.12 单独解释，不能用离屏通过替代。
+
+只构建播放器时可用 `-DBUILD_TESTING=OFF` 关闭测试目标。NVIDIA 兼容工具的 9 项保护测试独立运行（见 6.11），不增加播放器构建依赖。
 
 ## 5. 运行程序
 
@@ -250,7 +262,7 @@ build\mingw-release\MediaStudio.exe
 ### 6.4 播放列表
 
 - **添加文件**：菜单 **文件 → 添加到播放列表** 或拖拽文件到播放列表
-- **添加 RTSP 直播**：菜单 **文件 → 打开网络媒体…**；提交后添加到同一列表并开始连接
+- **添加直播**：菜单 **文件 → 打开网络媒体…**，支持 RTSP/RTMP/SRT；提交后添加到同一列表并开始连接
 - **删除列表项**：选中播放列表项后点击“➖ 移除”按钮
 - **播放列表项**：双击文件或直播项，也可通过上一首/下一首切换
 - **清空列表**：点击“🗑 清空”按钮
@@ -307,7 +319,7 @@ CMake/MinGW 默认构建中数据库功能关闭。此时菜单仍存在，但�
 
 #### 线程架构
 
-- **demux/control 线程**：读取压缩包并分发到音频/视频队列
+- **supervisor/demux 线程**：串行处理打开、探测、读包、seek、恢复和关闭，读取压缩包并分发到音频/视频队列
 - **音频工作线程**：从队列取包 → 解码 → 播放 → 更新音频主时钟
 - **视频工作线程**：从队列取包 → 解码 → 根据音频主时钟同步 → 渲染
 
@@ -316,8 +328,9 @@ CMake/MinGW 默认构建中数据库功能关闭。此时菜单仍存在，但�
 为解决 seek/变速时的状态混乱，引入 generation 机制：
 
 - **类比**：generation = 车次号，packet/frame = 乘客，音频/视频线程 = 接站的人
-- **seek/变速时**：`stream_generation.fetch_add(1)` 换车次
-- **旧包处理**：队列里的旧车次包被丢弃（`packet_generation != stream_generation`）
+- **完整归属**：`request_id / connection_attempt_id / generation` 分别标记用户请求、自动连接和媒体代次
+- **seek/变速时**：supervisor 刷新解码/队列并增加代次，再让音频线程重置设备代次
+- **旧包处理**：各层核对完整标签，旧 PCM、视频、频谱和晚到统计不能作为新连接输出
 - **效果**：旧速度的包不会用新速度解码，避免音频忽快忽慢
 
 #### 状态栏调试信息
@@ -328,7 +341,7 @@ CMake/MinGW 默认构建中数据库功能关闭。此时菜单仍存在，但�
 
 #### 音频主时钟
 
-- **WASAPI 播放进度**：`audio_output_->getPlayedSeconds()` 返回已播放秒数
+- **WASAPI 播放进度**：在所属音频线程采集设备实际消费进度，按值发布时钟
 - **时钟计算**：`audio_clock_base + playedSeconds * active_speed`
 - **视频同步**：视频帧根据音频主时钟等待/丢帧
 - **纯视频文件**：无音频时使用单调时钟控制节奏；纯音频仍按音频输出时钟推进
@@ -426,6 +439,21 @@ python tools/nvidia_opengl_compat.py restore --exe build/mingw-release-local/Med
 python -B tests/test_nvidia_opengl_compat.py -v
 ```
 
+### 6.12 直播阶段交付与已知限制
+
+本阶段交付本地文件与 RTSP/RTMP/SRT 直播。用网络对话框选择源、预设和适用的传输设置；直播暂停释放连接及声卡，保留静帧，继续/回到直播发起新请求。直播不提供 seek、倍速、暂停原位置续播或时移；切回本地文件恢复其原有控制。HTTP/HTTPS 类型与策略仍是后续点播的契约，公共入口尚未开放，不能因运行库列出这些协议就视为已完成。
+
+| 范围 | 已有验证 | 解释边界 |
+| --- | --- | --- |
+| RTSP | TCP/UDP、稳定/低延迟、三种轨道、暂停/继续、混合切换、故障与有限恢复 | 跨机弱网为隔离网段的定向合成实验，不代表互联网所有服务 |
+| RTMP / SRT | 两预设实际音画、取消、混合列表、服务重启恢复 | RTMP 仅客户端/FLV；SRT 仅 caller/live/MPEG-TS，URL 延迟参数为微秒 |
+| 本地 V1 | 文件/纯音频/纯视频、定位、0.5×/1×/2×实际推进、输出偏好、结束和重播 | 严格尾音完整性继续留后续 6.4，不把“已结束”直接等同尾音无缺失 |
+| 资源 | RTSP TCP 稳定 30 分钟，其余 RTSP 各 10 分钟，RTMP/SRT 两预设各 5 分钟及恢复；额外两轮 100 次、一轮 200 次操作 | NVIDIA 621.01 持续增长依赖 6.11 的程序兼容项规避；结论限于当前机器、流和观察窗口 |
+
+已知现象保留：一次 UDP 弱网解除后持续同步丢帧尚未定位；首种辅助时标编码流曾在低延迟起播触发 Full；5.3 首轮全量回归曾出现一次本地双轨倍速断言失败，补充诊断后重复/全量通过，但原原因未定位。后续失败应按请求、连接、代次、输出龄、队列和原始错误码分析，不以手动恢复或重跑通过冒充根因修复。
+
+长期验证结论与代码基线见 SUMMARY 3.33～3.37；原始日志、JUnit、CSV、图像、临时源码/构建在项目外 `E:\Learn\demos\network-player-validation`。4.4/5.2 记录跨机弱网与清理，5.3 记录耐久、负向基线和显卡兼容范围；5.4 整理交付及独立构建核验。重现实验只操作独占进程/端口，停止后检查实际读者、声卡及 worker 退出；不把关闭窗口或队列归零单独当作整个进程无泄漏证据。
+
 ---
 
 ## 7. 键盘快捷键
@@ -476,11 +504,10 @@ MEDIASTUDIO_ENABLE_MYSQL=OFF
 
 ```powershell
 cmake -S . -B build\mingw-release -G Ninja `
-  -DCMAKE_PREFIX_PATH=<path-to-qt> `
-  -DMEDIASTUDIO_QT_ROOT=<path-to-qt> `
+  -DCMAKE_PREFIX_PATH="C:/SDK/Qt/6.11.0/mingw_64" `
+  -DMEDIASTUDIO_QT_ROOT="C:/SDK/Qt/6.11.0/mingw_64" `
   -DMEDIASTUDIO_ENABLE_MYSQL=ON `
-  -DMEDIASTUDIO_MYSQL_CONNECTOR_ROOT=<path-to-mariadb-connector> `
-  -DMEDIASTUDIO_MYSQL_SERVER_ROOT=<path-to-mysql-server>
+  -DMEDIASTUDIO_MYSQL_CONNECTOR_ROOT="C:/SDK/mariadb-mingw64"
 ```
 
 ### 8.4 在代码中自动连接数据库

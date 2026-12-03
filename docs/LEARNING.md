@@ -8,10 +8,10 @@
 4. [FFmpeg音视频处理](#4-ffmpeg音视频处理)
 5. [OpenGL视频渲染](#5-opengl视频渲染)
 6. [音频处理与可视化](#6-音频处理与可视化)
-7. [Qt GUI与多线程](#7-qt-gui与多线程)
-8. [MySQL数据库集成](#8-mysql数据库集成)
+7. [MySQL数据库集成](#7-mysql数据库集成)
+8. [Qt GUI与多线程](#8-qt-gui与多线程)
 9. [媒体转码](#9-媒体转码)
-10. [问题排查与调试思路](#10-问题排查与调试思路)
+10. [问题排查与调试思路](#10-问题排查与调试思路实战案例)
 11. [核心概念速查表](#11-核心概念速查表)
 
 ---
@@ -70,78 +70,24 @@ PlayerController (状态管理)
 
 ### 1.3 线程模型
 
-#### 当前架构（第三步多线程重构）
+当前模型包括 Qt GUI 和三类播放执行线程；不是 GUI 每次切源创建一个 detached 加载线程：
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Qt 主线程 (GUI Thread)                       │
-│  - QApplication 事件循环                                       │
-│  - 用户输入处理 (鼠标/键盘/菜单)                               │
-│  - VideoWidget::paintGL() (OpenGL 渲染)                        │
-│  - UI 控件更新 (进度条/按钮/状态栏)                             │
-│  - QMetaObject::invokeMethod (跨线程 UI 更新)                   │
-├─────────────────────────────────────────────────────────────┤
-│            demux/control 线程 (主线程)                          │
-│  - PlayerController::playbackThread() 主循环                   │
-│  - decoder_->readPacket() (读取 AVPacket)                      │
-│  - 判断音频/视频流，分发到对应队列                               │
-│  - seek 处理：清空队列 + decoder_->seek()                      │
-│  - 变速处理：等待旧缓冲排空后再切速，再更新 setPlaybackSpeed() │
-│  - 队列流控：队列超过 80 个包时休眠                              │
-├─────────────────────────────────────────────────────────────┤
-│                  音频工作线程 (Audio Worker)                     │
-│  - audio_packets_.pop() (从队列取包)                           │
-│  - decoder_->decodeAudioPacket() (解码音频)                    │
-│  - 音量调整 → audio_output_->play() (WASAPI 播放)               │
-│  - 更新音频主时钟 (audio_clock_base + playedSeconds * speed)    │
-│  - FFT 频谱可视化 → video_widget_->setSpectrumData()           │
-│  - generation 检查：跳过旧车次的帧                              │
-├─────────────────────────────────────────────────────────────┤
-│                  视频工作线程 (Video Worker)                     │
-│  - video_packets_.pop() (从队列取包)                           │
-│  - decoder_->decodeVideoPacket() (解码视频)                    │
-│  - 音视频同步：根据音频主时钟等待/丢帧                          │
-│  - 纯视频文件：根据单调时钟同步                                 │
-│  - video_widget_->setVideoFrame() (渲染视频帧)                  │
-│  - generation 检查：跳过旧车次的帧                              │
-├─────────────────────────────────────────────────────────────┤
-│              异步加载线程 (Async Load Thread)                    │
-│  - MainWindow::requestLoadAndPlay() 中的 std::thread            │
-│  - player_->loadFile() (文件加载)                              │
-│  - 数据库同步 (getMediaByPath / addMedia / recordPlayHistory)   │
-└─────────────────────────────────────────────────────────────┘
+```text
+GUI：打开/控制命令、按值快照、列表与本地媒体库、OpenGL 绘制
+  └─ PlayerController::requestOpen / stopAsync / requestShutdown
+       └─ supervisorLoop：串行打开、探测、读包、seek、恢复、关闭
+            ├─ audio worker：取包、解码、重采样/atempo、WASAPI、音频时钟
+            └─ video worker：取包、解码、按音频时钟同步、提交带标签的帧
+                 └─ VideoWidget：GUI 定时绘制；拒绝过期标签
 ```
 
-#### 关键设计：generation 机制（车次号）
+`PlayerController` 构造时创建可 join 的 supervisor，旧连接的 worker 和设备收尾后才执行新连接。转码另有受管理的任务线程，与播放命令分开；GUI 不直接执行媒体网络 I/O。
 
-- **类比**：generation = 车次号，packet/frame = 乘客，音频/视频线程 = 接站的人
-- **seek/变速时**：`stream_generation.fetch_add(1)` 换车次
-- **旧包处理**：队列里的旧车次包被丢弃（`packet_generation != stream_generation`）
-- **避免混用**：旧速度的包不会用新速度解码，避免音频忽快忽慢
+每份包、帧及输出使用 `PlaybackEpoch{request_id, connection_attempt_id, generation}`：手动打开/继续直播/回到直播建立新请求；自动恢复沿用请求并增加连接尝试；本地定位/切速刷新媒体代次。各层都核对完整标签，旧 PCM、视频、频谱及晚到统计不能被当作新连接输出。保留的静帧只是历史显示，不能证明当前连接已经出帧。
 
-#### 关键设计：音频主时钟
+有音频时，以音频线程采集的 WASAPI 实际消费进度建立媒体时钟，视频按它等待或丢弃过期帧；无可信当前音频时钟时使用视频的单调时钟锚点。当前位置优先取有效音频位置，否则用视频呈现位置。提交 FPS、解码 FPS、实际 GL 绘制及屏幕呈现分别解释；声卡 padding 是当前待播，不等于设备总容量或端到端延迟。
 
-- **WASAPI 播放进度**：`audio_output_->getPlayedSeconds()` 返回已播放秒数
-- **时钟计算**：`audio_clock_base + playedSeconds * active_speed`
-- **视频同步**：视频帧根据音频主时钟等待/丢帧
-- **纯视频文件**：无音频时使用单调时钟同步（`playback_anchor` + `anchor_pts`）；纯音频仍使用音频输出时钟
-
-#### 关键设计：播放调试信息
-
-播放器状态栏会显示一组轻量统计：渲染 FPS、解码 FPS、A/V diff、丢帧总数、音频/视频队列和音频缓冲。它们主要用于快速判断是解码、同步还是输出侧出现压力。
-
-当前“渲染 FPS”实际统计视频 worker 向控件提交帧的次数；A/V diff 在进入同步等待前记录，停滞时二者都可能保留旧值。判断播放或 EOF 是否完成，需要同时观察媒体位置、输出与线程收尾，不能只看统计数值或“正在播放”的文字。声卡环回能够提供端点输出的证据，但包含系统混音，不能替代主观听感、精确音画同步或尾音完整性验证。
-
-#### 与单线程版本对比
-
-| 特性 | 单线程版本 | 多线程版本（第三步） |
-|------|----------|-------------------|
-| 线程数 | 1 个播放线程 | 3 个线程（demux + 音频 + 视频） |
-| 解码方式 | 顺序解码 | 并行解码 |
-| 音视频同步 | 视频时钟优先 | 音频主时钟 |
-| 队列 | 无 | PacketQueue（线程安全） |
-| seek/变速 | 直接调用 | generation 机制 + 队列清空 |
-| 性能 | 单核受限 | 多核并行 |
+资源职责及取消见 3.2、4.6～4.7 和 8.4；直播恢复、积压、预设及验证见 4.12～4.23。
 
 ### 1.4 核心依赖库
 
@@ -153,7 +99,7 @@ PlayerController (状态管理)
 | OpenGL              | 3.3 Core    | 图形渲染        | glGenTextures, glTexSubImage2D, glUseProgram        |
 | GLEW                | 2.3.1       | OpenGL 扩展加载 | glewInit, glewGetProcAddress                        |
 | WASAPI              | Windows API | 音频输出        | IAudioClient, IAudioRenderClient                    |
-| MySQL Connector/C++ | 8.0         | 数据库连接       | sql::Connection, sql::PreparedStatement             |
+| MariaDB/MySQL C API | 可选，匹配工具链 ABI | 数据库连接 | mysql_real_connect, mysql_query, mysql_free_result |
 
 
 ---
@@ -169,11 +115,11 @@ PlayerController (状态管理)
 | --------- | ------------------------- | ------------- | ---------------------------------------------------------------------------------------------------- | -------------------------- |
 | **入口**    | `main.cpp`                | 程序入口          | COM 初始化、QApplication 创建、命令行参数处理                                                                      | Qt, COM                    |
 | **界面声明**  | `MainWindow.h`            | GUI 声明        | UI 控件、信号槽、核心成员变量、快捷键方法                                                                               | Qt Widgets                 |
-| **界面实现**  | `MainWindow.cpp`          | GUI 实现 + 事件处理 | `requestLoadAndPlay()` 异步加载、`setupShortcuts()` 全局快捷键、数据库同步逻辑                                         | Qt, 多线程, MySQL             |
-| **控制枢纽**  | `PlayerController.h/.cpp` | 播放控制          | `loadFile()`/`play()`/`stop()` 生命周期、`playbackThread()` 三线程架构、`stream_generation` 机制、音频主时钟 | C++17, std::thread, atomic |
+| **界面实现**  | `MainWindow.cpp`          | GUI 实现 + 事件处理 | `requestPlayback()` 命令投递、`setupShortcuts()`、按请求同步本地媒体库                                         | Qt, 多线程, MySQL             |
+| **控制枢纽**  | `PlayerController.h/.cpp` | 播放控制          | `requestOpen()`/`stopAsync()`、`supervisorLoop()`、三层标签、分轨输出与音频主时钟 | C++17, std::thread, atomic |
 | **队列**     | `PacketQueue.h/.cpp`      | 线程安全队列       | `push()`/`pop()` 阻塞等待、`abort()`/`finish()` 终止标志、线程同步                                          | C++17, std::mutex, condition_variable |
 | **解码器**   | `MediaDecoder.h/.cpp`     | FFmpeg 解码     | `readPacket()`/`decodeAudioPacket()`/`decodeVideoPacket()` 分离接口、`setPlaybackSpeed()` atempo 滤镜重建       | FFmpeg, 音视频处理              |
-| **音频输出**  | `AudioOutput.h/.cpp`      | WASAPI 音频     | `init()` 六步流程、`play()` 缓冲区写入、`getPlayedSeconds()` 音频主时钟、`reset()` 重置                               | WASAPI, COM                |
+| **音频输出**  | `AudioOutput.h/.cpp`      | WASAPI 音频     | 所属音频线程的 `init()` / PCM 提交、`sample()` 实际消费进度、`reset()` 与 `cleanup()` | WASAPI, COM |
 | **视频显示**  | `VideoWidget.h/.cpp`      | Qt OpenGL     | `QOpenGLWidget` 三件套、帧缓冲互斥锁、`clearFrame()`、焦点策略 `NoFocus`                                             | Qt OpenGL, 多线程             |
 | **视频渲染**  | `VideoRenderer.h/.cpp`    | OpenGL 渲染     | 着色器编译、纹理上传、`glTexSubImage2D`、7 种 GLSL 特效                                                             | OpenGL, GLSL               |
 | **音频可视化** | `AudioVisualizer.h/.cpp`  | FFT 频谱        | `fft()` Cooley-Tukey 实现、窗函数、分贝归一化                                                                    | 数字信号处理                     |
@@ -185,11 +131,11 @@ PlayerController (状态管理)
 ### 2.2 架构理解口诀
 
 - **一条主线**：`MainWindow` 收到用户操作 → 调用 `PlayerController` → `MediaDecoder` 解码 → `AudioOutput` 播放音频 + `VideoWidget` 显示视频
-- **三个线程**：Qt 主线程（GUI + OpenGL）+ demux/control 线程（读包分发）+ 音频线程（解码播放）+ 视频线程（解码渲染）
+- **执行线程**：Qt GUI + supervisor/demux + 音频 worker + 视频 worker；转码另有受管理任务
 - **两个队列**：`audio_packets_`（音频包队列）+ `video_packets_`（视频包队列）
 - **generation 机制**：seek/变速时换车次，旧车次的包被丢弃
 - **音频主时钟**：WASAPI 播放进度作为时间基准，视频根据音频时钟同步
-- **四道关卡**：`load_request_id_`（UI 层去重）→ `lifecycle_mutex_`（控制器层互斥）→ `session_id_`（播放线程层会话隔离）→ `stream_generation`（队列层车次隔离）
+- **三层归属**：`request_id` → `connection_attempt_id` → `generation`，包、PCM、视频及统计均核对完整标签
 - **五个同步**：原子变量（标志位）、互斥锁（临界区）、递归锁（生命周期）、条件变量（队列阻塞）、Qt 队列调用（跨线程 UI 更新）
 
 ### 2.3 分步改进与文档维护
@@ -204,351 +150,52 @@ PlayerController (状态管理)
 
 ### 3.1 MainWindow - 用户界面与事件中心
 
-#### 技术栈
+GUI 使用 Qt Widgets、定时器和信号槽；数据库可选，当前连接接口为 MariaDB/MySQL C API。
 
-- Qt 6.11 (QMainWindow, QDockWidget, QShortcut, QMetaObject)
-- 多线程 (std::thread, std::atomic, std::mutex)
-- MySQL Connector/C++ (sql::Connection, sql::PreparedStatement)
+1. `openFile()` / `openNetworkMedia()` 生成显式 `PlaybackSource`，先校验地址，再经 `appendPlaylistEntry()` / `openPlaylistEntry()` 进入统一入口。列表控件只保存网络源的脱敏标签，原 URL 仅保存在源对象内存中。
+2. `requestPlayback()` 检查关窗状态与源有效性，再调用 `PlayerController::requestOpen()`；它保存返回的请求号，立刻按快照刷新控件，不等待网络打开。只有本地源设置 `library_request_id_`。
+3. `updatePlaybackInfo()` 定时取按值快照，更新控制能力、媒体/网络详情；`syncLocalLibrary()` 只处理同编号的已打开本地请求，每次最多同步一次。直播不进入媒体库路由。
+4. `setupShortcuts()` 使用 `Qt::ApplicationShortcut`；`VideoWidget` 不抢焦点。直播/本地控制能力由快照决定，不把 seek/倍速按钮套给所有网络源。
+5. `closeEvent()` 关闭新命令入口，取消播放、转码和所属对话框，保留事件循环等待后台收尾；`finishCloseWhenReady()` 确认 supervisor、转码及嵌套对话框均完成，才接受最终关闭。
 
-#### 核心逻辑
-
-**1. 异步文件加载 (`requestLoadAndPlay`)**
-
-```cpp
-// 问题：快速切换文件时，多个 loadFile() 并发调用导致 FFmpeg 状态损坏
-// 解决：使用原子 ID + 互斥锁实现请求序列化
-void MainWindow::requestLoadAndPlay(const std::string& path, const QString& display_name) {
-    // 生成唯一请求 ID
-    int request_id = ++load_request_id_;
-    
-    std::thread([this, path, display_name, request_id]() {
-        std::lock_guard<std::mutex> lock(load_mutex_);
-        // 检查请求是否过期（如果有新请求到达，旧请求直接返回）
-        if (request_id != load_request_id_.load()) return;
-        
-        // 加载文件
-        bool loaded = player_->loadFile(path);
-        
-        // 数据库同步逻辑
-        if (loaded && db_connected_) {
-            MediaInfo info = player_->getMediaInfo();
-            MediaInfo db_info;
-            if (database_->getMediaByPath(path, db_info)) {
-                // 已存在：同步数据库中的 ID 和收藏状态
-                info.db_id = db_info.db_id;
-                info.is_favorite = db_info.is_favorite;
-            } else {
-                // 不存在：添加到数据库
-                int id = database_->addMedia(info);
-                info.db_id = id;
-            }
-            player_->setMediaInfo(info);
-            database_->recordPlayHistory(info.db_id);
-        }
-        
-        // 跨线程更新 UI
-        QMetaObject::invokeMethod(this, [this]() {
-            btn_play_->setText("⏸");
-            statusBar()->showMessage("正在播放: xxx");
-        }, Qt::QueuedConnection);
-    }).detach();
-}
-```
-
-**2. 全局快捷键 (`setupShortcuts`)**
-
-```cpp
-// 问题：UI 控件焦点导致快捷键失效（如 VideoWidget 抢占焦点）
-// 解决：使用 QShortcut + ApplicationShortcut 上下文
-void MainWindow::setupShortcuts() {
-    // Space - 播放/暂停
-    QShortcut* shortcutSpace = new QShortcut(QKeySequence(Qt::Key_Space), this);
-    shortcutSpace->setContext(Qt::ApplicationShortcut);  // 全局生效
-    connect(shortcutSpace, &QShortcut::activated, this, &MainWindow::togglePlayPause);
-    
-    // Esc - 退出
-    QShortcut* shortcutEsc = new QShortcut(QKeySequence(Qt::Key_Escape), this);
-    shortcutEsc->setContext(Qt::ApplicationShortcut);
-    connect(shortcutEsc, &QShortcut::activated, this, &MainWindow::close);
-    
-    // F - 收藏切换
-    QShortcut* shortcutF = new QShortcut(QKeySequence(Qt::Key_F), this);
-    shortcutF->setContext(Qt::ApplicationShortcut);
-    connect(shortcutF, &QShortcut::activated, this, [this]() {
-        if (db_connected_) {
-            MediaInfo info = player_->getMediaInfo();
-            info.is_favorite = !info.is_favorite;
-            database_->updateMedia(info);
-            player_->setMediaInfo(info);
-        }
-    });
-}
-```
-
-**3. 焦点策略修复**
-
-```cpp
-// VideoWidget.cpp
-VideoWidget::VideoWidget(QWidget* parent) : QOpenGLWidget(parent) {
-    setFocusPolicy(Qt::NoFocus);  // 关键：不抢占焦点，确保 Esc 等全局快捷键生效
-}
-```
-
-#### 使用方法
-
-- **打开文件**：菜单 文件 → 打开，或拖拽文件到窗口
-- **播放控制**：工具栏按钮或快捷键（Space 播放/暂停、Esc 退出、↑/↓ 音量）
-- **数据库连接**：菜单 工具 → 连接数据库，输入 MySQL 连接信息
-- **收藏功能**：按 F 键切换收藏状态（需先连接数据库）
+对应源码为 `src/MainWindow.cpp`；这里描述实际调用链，不再展示旧的 `requestLoadAndPlay()` detached 线程示例。打开、快捷键、列表、数据库和转码操作见 USAGE。
 
 ### 3.2 PlayerController - 播放状态与线程管理
 
-#### 技术栈
+`PlayerController` 使用普通互斥锁、原子状态、条件变量和可 join 的 `std::thread`。当前入口是 `requestOpen()` / `stopAsync()`，已经没有 `loadFile()`、`lifecycle_mutex_` 或 `session_id_`。
 
-- C++17 (std::thread, std::atomic, std::recursive_mutex, std::condition_variable)
-- FFmpeg (通过 MediaDecoder)
-- WASAPI (通过 AudioOutput)
+| 调用顺序 | 职责与关键执行逻辑 |
+| --- | --- |
+| `requestOpen()` → `requestOpenLocked()` | 在 `snapshot_mutex_` 内取消旧 I/O/恢复等待，abort 旧队列并替换尚未开始的打开命令，发布新标签和取消对象，再通知 `command_changed_`；返回请求号 |
+| `supervisorLoop()` | 等待命令时条件变量释放快照锁；取出请求并重置队列后解锁，串行执行打开、探测、播放和旧输入关闭；不在快照锁内执行网络 I/O 或 worker join |
+| `runRequest()` → `demuxAndPlay()` | 安装源策略/期限，创建按轨 worker。supervisor 读包分发；两条 worker 解码/flush 时持 `codec_mutex_`，读包不持该锁；声卡和 COM 在音频线程创建、使用、析构 |
+| `getPlaybackSnapshot()` | 在快照锁内复制状态、元信息及统计，GUI 不读取后台 `AVFormatContext`、解码器或声卡对象 |
+| `stopAsync()` / `requestShutdown()` | 立即取消当前 I/O 和恢复等待；打开/停止还 abort 队列唤醒等待者。关窗封闭入口后等待后台退出，不从 GUI 直接关闭正在使用的 FFmpeg/WASAPI 对象 |
+| `demuxAndPlay()` 尾部 → `supervisorLoop()` → `shutdown()` | 置 worker 退出条件、abort 队列、释放临时 packet，在快照锁外 join 两条 worker，再关闭解码输入。最终 supervisor 发布完成标记，由所有者 join supervisor 后销毁控件 |
 
-#### 核心逻辑
-
-**1. 生命周期互斥 (`lifecycle_mutex`_)**
-
-```cpp
-// 问题：loadFile() 内部调用 stop()，两者都需要加锁，std::mutex 会死锁
-// 解决：使用 std::recursive_mutex 允许同一线程重复加锁
-bool PlayerController::loadFile(const std::string& filename) {
-    std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
-    stop();  // stop() 内部也要加同一把锁，递归锁允许
-    // ... 打开新文件
-}
-
-void PlayerController::stop() {
-    std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
-    // ... 停止逻辑
-}
-```
-
-**2. 会话隔离 (`session_id_`)**
-
-```cpp
-// 问题：旧播放线程在新文件加载后继续运行，导致状态混乱
-// 解决：每次 play() 递增 session_id_，旧线程检测到不匹配则退出
-void PlayerController::play() {
-    session_id_++;  // 新会话
-    playing_ = true;
-    paused_ = false;
-    if (!playback_thread_.joinable()) {
-        playback_thread_ = std::thread(&PlayerController::playbackThread, this);
-    }
-}
-
-void PlayerController::playbackThread() {
-    const int my_session = session_id_.load();  // 记录当前会话 ID
-    while (!stop_requested_ && session_id_.load() == my_session) {
-        // 播放逻辑
-    }
-    // session_id_ 变化时自动退出
-}
-```
-
-**3. 视频时钟优先 (倍速时间跳动修复)**
-
-```cpp
-// 问题：倍速时音频/视频 PTS 混合更新导致时间显示跳动
-// 解决：优先使用视频时钟，无视频时才用音频时钟
-const bool use_video_clock = decoder_->hasVideo();
-
-if (use_video_clock && frame.type == DecodedFrame::Type::Video) {
-    // 视频帧：直接使用视频 PTS
-    current_time_ = frame.pts;
-} else if (!use_video_clock && frame.type == DecodedFrame::Type::Audio) {
-    // 纯音频：使用音频 PTS
-    current_time_ = frame.pts;
-}
-// 避免：音频/视频 PTS 混合更新导致时间跳动
-```
-
-#### 使用方法
-
-- **加载文件**：`loadFile(path)` - 打开媒体文件
-- **播放控制**：`play()` / `pause()` / `stop()` / `seek(seconds)`
-- **参数调节**：`setVolume(0.0-1.0)` / `setSpeed(0.25-4.0)` / `setEffect(effect)`
-- **播放列表**：`setPlaylist(files)` / `nextFile()` / `prevFile()`
+本地暂停保留位置；seek/切速由 supervisor 在适当时机刷新 codec 和队列、增加代次，再让音频线程重置设备代次。直播暂停释放连接/声卡，继续建立新请求；自动重连沿用请求、增加连接尝试并重建时钟。次数、总期限、输出健康与队列 Full 共用直播恢复策略，细节见 4.12～4.18。
 
 ### 3.3 MediaDecoder - FFmpeg 解码核心
 
-#### 技术栈
+`MediaDecoder` 封装 FFmpeg 解封装、按轨解码、格式转换和音频滤镜。打开/读取/seek/关闭由 supervisor 串行拥有；GUI 使用快照，不访问解码器。
 
-- FFmpeg 8.0 (avformat, avcodec, swscale, swresample, avfilter)
-- C++17 (std::unique_ptr, RAII)
+1. `open(const PlaybackSource&, shared_ptr<MediaIoControl>)` 先创建格式上下文并安装中断回调，再按源类型设置输入参数，执行 `avformat_open_input()`、`avformat_find_stream_info()` 和解码器初始化。取消覆盖打开、探测与读取；具体返回值区分错误、取消和期限。
+2. `readPacketResult()` 只交付选中轨道的压缩包，并区分暂时无包、EOF、取消、超时和原始错误；`isAudioPacket()` / `isVideoPacket()` 决定队列，不在 GUI 中读取 `AVStream`。
+3. `decodeAudioPacket()` / `decodeVideoPacket()` 完成 send/receive。worker 在 `codec_mutex_` 下调用，随后在锁外输出；支持的 YUV420P 帧保留平面供 GPU 转换，其他格式按现有转换路径回退，不能描述成全部先转 RGBA。
+4. 音频经重采样和 `atempo` 转换。`setPlaybackSpeed()` 为本地偏好更新滤镜，`buildAtempoFilterChain()` 按 0.5～2.0 的分段组合项目提供的 0.25～4.0 倍速；1.0×使用直出路径。直播固定 1.0×。
+5. 本地 EOF 分别调用 `flushAudioDecoder()` / `flushVideoDecoder()`，等待队列、codec 和声卡尾部排空；直播 EOF 按源策略进入有限恢复。`close()` 在 worker 已退出后释放上下文。
 
-#### 核心逻辑
-
-**1. 解码流程**
-
-```cpp
-bool MediaDecoder::open(const std::string& filename) {
-    // 1. 打开文件
-    avformat_open_input(&format_ctx_, filename, nullptr, nullptr);
-    // 2. 探测流信息
-    avformat_find_stream_info(format_ctx_, nullptr);
-    // 3. 查找解码器
-    AVCodec* codec = avcodec_find_decoder(codec_params->codec_id);
-    // 4. 创建解码器上下文
-    video_codec_ctx_ = avcodec_alloc_context3(codec);
-    // 5. 复制参数
-    avcodec_parameters_to_context(video_codec_ctx_, codec_params);
-    // 6. 打开解码器
-    avcodec_open2(video_codec_ctx_, codec, nullptr);
-    // 7. 初始化转换上下文
-    sws_ctx_ = sws_getContext(...);  // 视频色彩转换
-    swr_ctx_ = swr_alloc_set_opts(...);  // 音频重采样
-}
-
-bool MediaDecoder::decodeVideoPacket(const AVPacket* packet, std::vector<DecodedFrame>& out_frames) {
-    // 1. 将压缩包发送给解码器
-    avcodec_send_packet(video_codec_ctx_, packet);
-    // 2. 拉取当前可用的视频帧
-    receiveVideoFrames(out_frames);
-    // 4. 转换格式
-    if (video) sws_scale(sws_ctx_, ...);  // YUV→RGB
-    if (audio) swr_convert(swr_ctx_, ...);  // 重采样 + atempo
-}
-```
-
-**2. 音频倍速滤波器 (`atempo`)**
-
-```cpp
-// 问题：倍速时音频变调或静音
-// 解决：使用 FFmpeg atempo 滤波器
-bool MediaDecoder::initAudioFilterGraph() {
-    // 创建滤波图：abuffer → atempo → abuffersink
-    audio_filter_graph_ = avfilter_graph_alloc();
-    
-    // abuffer (音频源)
-    avfilter_graph_create_filter(&audio_buffer_src_ctx_, 
-        avfilter_get_by_name("abuffer"), "in", args, nullptr, audio_filter_graph_);
-    
-    // atempo (变速)
-    std::string filter_desc = buildAtempoFilterChain(playback_speed_);
-    avfilter_graph_parse_ptr(audio_filter_graph_, filter_desc.c_str(), 
-        &inputs, &outputs, nullptr);
-    
-    // abuffersink (音频接收)
-    avfilter_graph_create_filter(&audio_buffer_sink_ctx_,
-        avfilter_get_by_name("abuffersink"), "out", nullptr, nullptr, audio_filter_graph_);
-    
-    avfilter_graph_config(audio_filter_graph_, nullptr);
-}
-
-std::string MediaDecoder::buildAtempoFilterChain(float speed) const {
-    if (speed == 1.0f) return "";  // 1.0x 时 bypass
-    // atempo 只支持 0.5-2.0x，需要级联实现更大倍速
-    if (speed > 2.0f) {
-        return "atempo=2.0,atempo=" + std::to_string(speed / 2.0f);
-    } else if (speed < 0.5f) {
-        return "atempo=0.5,atempo=" + std::to_string(speed / 0.5f);
-    } else {
-        return "atempo=" + std::to_string(speed);
-    }
-}
-```
-
-#### 使用方法
-
-- **打开文件**：`open(path)` - 初始化解码器
-- **解码视频包**：`decodeVideoPacket(packet, frames)` - 从视频包获取解码帧
-- **解码音频包**：`decodeAudioPacket(packet, frames)` - 从音频包获取解码帧
-- **跳转**：`seek(seconds)` - 跳转到指定时间
-- **倍速**：`setPlaybackSpeed(speed)` - 设置播放速度
-- **获取信息**：`getMediaInfo()` - 获取媒体元数据
+这些是当前接口与调用职责；完整源码的错误处理、引用所有权与时间基不可省略。源策略/I/O 见 4.4，分轨锁见 4.6，EOF 与本地回归见 4.21。
 
 ### 3.4 MediaDatabase - MySQL 媒体库
 
-#### 技术栈
+当前可选实现使用 MariaDB/MySQL **C API**，不是 `sql::Connection` 或 C++ Connector。公开 CMake 预设默认 `MEDIASTUDIO_ENABLE_MYSQL=OFF`；开启时需要与工具链兼容的 Connector/C。
 
-- MySQL Connector/C++ 8.0
-- SQL (PreparedStatement, 事务)
+`connect()` 调用 `mysql_init()`、`mysql_real_connect()` 并设置 utf8mb4；`disconnect()` / 析构关闭连接。查询使用 `mysql_query()` / `mysql_store_result()`，读取后释放结果；文本经连接对应的 `mysql_real_escape_string()` 转义，不宣称当前实现已经改成 PreparedStatement。
 
-#### 核心逻辑
+GUI 持有数据库连接。`syncLocalLibrary()` 核对源类型、请求号和已打开状态后，查询/添加本地记录并回写该请求的库信息，再记录历史；网络 URL 不进入这条路径。5.2/5.4 验证可选构建和路由边界，不连接真实用户数据库做写入，数据库/SQL 实现也未在网络改造中重写。
 
-**1. 连接管理 (Debug/Release 兼容)**
-
-```cpp
-// 问题：Debug 模式下连接数据库崩溃（STL 二进制不兼容）
-// 解决：使用 ConnectOptionsMap + 建议 Release 模式
-bool MediaDatabase::connect(const std::string& host, const std::string& user,
-                             const std::string& password, const std::string& database) {
-    try {
-        driver_ = sql::mysql::get_mysql_driver_instance();
-        sql::ConnectOptionsMap connection_options;
-        connection_options["hostName"] = host;
-        connection_options["userName"] = user;
-        connection_options["password"] = password;
-        connection_options["schema"] = database;
-        connection_options["port"] = 3306;
-        connection_options["OPT_RECONNECT"] = true;
-        connection_ = driver_->connect(connection_options);
-        return connection_ != nullptr;
-    } catch (const sql::SQLException& e) {
-        last_error_ = std::string("连接失败: ") + e.what();
-        return false;
-    }
-}
-```
-
-**2. 路径查询 (`getMediaByPath`)**
-
-```cpp
-// 用途：加载文件时检查是否已在数据库中
-bool MediaDatabase::getMediaByPath(const std::string& path, MediaInfo& info) {
-    sql::PreparedStatement* pstmt = connection_->prepareStatement(
-        "SELECT * FROM media_library WHERE file_path = ?"
-    );
-    pstmt->setString(1, path);
-    sql::ResultSet* rs = pstmt->executeQuery();
-    bool found = false;
-    if (rs->next()) {
-        readMediaFromResultSet(rs, info);
-        found = true;
-    }
-    delete rs;
-    delete pstmt;
-    return found;
-}
-```
-
-**3. 自动同步逻辑**
-
-```cpp
-// MainWindow.cpp 中的调用
-if (db_connected_) {
-    MediaInfo info = player_->getMediaInfo();
-    MediaInfo db_info;
-    if (database_->getMediaByPath(path, db_info)) {
-        // 已存在：同步数据库状态
-        info.db_id = db_info.db_id;
-        info.is_favorite = db_info.is_favorite;
-        info.title = db_info.title;
-        info.tags = db_info.tags;
-    } else {
-        // 不存在：插入新记录
-        int id = database_->addMedia(info);
-        info.db_id = id;
-    }
-    player_->setMediaInfo(info);
-    database_->recordPlayHistory(info.db_id);
-}
-```
-
-#### 使用方法
-
-- **连接数据库**：`connect(host, user, password, database)`
-- **添加媒体**：`addMedia(info)` - 插入新记录
-- **查询媒体**：`getMediaById(id)` / `getMediaByPath(path)`
-- **更新媒体**：`updateMedia(info)` - 更新收藏状态等
-- **播放历史**：`recordPlayHistory(media_id)` - 记录播放
-- **获取收藏**：`getFavorites()` - 获取收藏列表
+实际接口包括 `getMediaByPath(path, info)`、`addMedia(info)`、`updateMedia(id, info)`、`recordPlayHistory(id)`，以 `src/MediaDatabase.h/.cpp` 为准。连接及初始化见 USAGE 8。
 
 ---
 
@@ -576,42 +223,9 @@ FFmpeg处理媒体文件的核心数据流：
 
 ### 4.2 代码学习路线
 
-**第一步**：阅读 `MediaDecoder.cpp` 的 `open()` 函数
+按实际数据流阅读 `MediaDecoder::open()` → `readPacketResult()` → `decodeAudioPacket()` / `decodeVideoPacket()` → 各轨 flush → `close()`。先区分格式上下文与 codec 的所有权，再看返回码、取消和时间基缓存，不用已移除的单循环 `decodeVideoFrame()` 当作当前入口。
 
-以下是简化的调用顺序。实际打开前先分配格式上下文并安装中断回调，再按源类型设置输入选项。
-
-```cpp
-// 打开、探测、初始化解码器：
-avformat_open_input(&format_ctx_, filename, nullptr, nullptr);  // 1.打开文件
-avformat_find_stream_info(format_ctx_, nullptr);                  // 2.探测流信息
-avcodec_find_decoder(codec_params->codec_id);                     // 3.找解码器
-avcodec_alloc_context3(codec);                                     // 4.创建上下文
-avcodec_parameters_to_context(codec_ctx_, codec_params);           // 5.复制参数
-avcodec_open2(codec_ctx_, codec, nullptr);                         // 6.打开解码器
-```
-
-**第二步**：阅读 `decodeVideoFrame()` 函数
-
-```cpp
-// 解码循环的核心：
-while (av_read_frame(format_ctx_, packet) >= 0) {           // 读取压缩包
-    if (packet->stream_index == video_stream_index_) {       // 过滤视频流
-        avcodec_send_packet(codec_ctx_, packet);              // 发送给解码器
-        avcodec_receive_frame(codec_ctx_, frame);             // 获取解码帧
-    }
-}
-```
-
-**第三步**：理解色彩空间转换
-
-```cpp
-// 视频解码后是YUV格式，OpenGL需要RGB
-sws_scale(sws_ctx_,           // 转换上下文
-    frame->data,              // 源数据（YUV）
-    frame->linesize,          // 源行跨度
-    0, frame->height,         // 起始行和行数
-    rgb_data, rgb_linesize);  // 目标数据（RGB）
-```
+视频优先看 `DecodedFrame` 的平面、步长、色彩范围及矩阵标记如何交给 `VideoWidget` / `VideoRenderer`。支持的 YUV420P 使用 GPU YUV→RGB；回退格式才走相应转换，不把 `sws_scale()` 当作所有帧的必经步骤。音频再看 `swr_convert()`、atempo 以及设备帧数如何转换成真实播放位置。
 
 ### 4.3 关键知识点
 
@@ -921,6 +535,14 @@ MySQL ON 的原构建与项目外全新 OFF 构建均通过，测试窗口使用
 
 ---
 
+### 4.23 直播阶段交付与点播基线（5.4）
+
+5.4 将 README、操作与学习文档对齐到当前受管理会话实现：公开产品边界是本地文件和 RTSP/RTMP/SRT 直播，HTTP/HTTPS 只有契约预留。长期验证按层区分：纯策略/回环/离屏 CTest、用户原样片的实际 WASAPI/GL、跨机定向弱网，以及 5.3 的长时与压力；每层证据只证明自己的范围。
+
+调用链应从 GUI `requestPlayback()` → 控制器 `requestOpen()` → `supervisorLoop()` → `runRequest()` / `demuxAndPlay()` → 两轨 worker → GUI 绘制理解。关窗沿 `closeEvent()` → `requestShutdown()` → 队列/worker/输入收尾 → `finishCloseWhenReady()` → 控制器 join 退出，具体锁与取消机制见 3.2、8.4～8.6。它与旧的 detached 加载线程/递归生命周期锁模型不同。
+
+进入点播前需保留三类源的策略边界：直播断线回到最新处，本地 EOF 排空，未来点播按实际服务/输入能力开放时长、定位、倍速与原位恢复。后续编号才接入 HTTP 打开、能力探测和恢复，不能把运行库协议列表、NetworkVod 类型或 WaitForSpace API 当作已经完成公共点播。已知 UDP/倍速/辅助流现象及 NVIDIA 兼容范围继续保留，证据与构建交付见 SUMMARY 3.37、操作边界见 USAGE 6.12。
+
 ## 5. OpenGL视频渲染
 
 ### 5.1 渲染管线
@@ -1035,25 +657,11 @@ window_[i] = 0.5 * (1.0 - cos(2.0 * M_PI * i / (FFT_SIZE - 1)));
 
 ### 7.1 连接流程
 
-**阅读文件**：`MediaDatabase.cpp` 的 `connect()` 函数
+当前链路为 `mysql_init()` → `mysql_real_connect()` → `mysql_set_character_set(..., "utf8mb4")`；连接失败释放已创建句柄，退出通过 `mysql_close()` 释放。使用的是 C API，与旧笔记中的 C++ Connector 驱动单例不同。
 
-```cpp
-// 三步连接：
-driver_ = sql::mysql::get_mysql_driver_instance();  // 1.获取驱动
-connection_ = driver_->connect(url, user, password);  // 2.建立连接
-connection_->setSchema(database);                      // 3.选择数据库
-```
+### 7.2 当前查询与字符串处理
 
-### 7.2 PreparedStatement防SQL注入
-
-```cpp
-// ❌ 危险写法（SQL注入风险）：
-stmt->execute("SELECT * FROM media WHERE name = '" + name + "'");
-
-// ✅ 安全写法（参数化查询）：
-pstmt = connection_->prepareStatement("SELECT * FROM media WHERE name = ?");
-pstmt->setString(1, name);  // 参数自动转义
-```
+现有数据库模块通过连接对应的 `mysql_real_escape_string()` 生成文本字面量，查询后用 `mysql_store_result()` / `mysql_free_result()` 管理结果。参数化查询是可学习的另一种设计，但当前项目未实施这一重构；不将其写成已有能力或本轮验收项。
 
 ### 7.3 数据库初始化
 
@@ -1062,13 +670,9 @@ pstmt->setString(1, name);  // 参数自动转义
 mysql -u root -p < sql/init_database.sql
 ```
 
-### 7.4 在代码中启用数据库
+### 7.4 启用可选数据库
 
-编辑 `main.cpp`，取消以下行的注释：
-
-```cpp
-window.connectDatabase("127.0.0.1", "root", "你的密码", "media_center");
-```
+配置 `MEDIASTUDIO_ENABLE_MYSQL=ON` 并提供匹配 MinGW ABI 的 Connector/C，构建后从“工具 → 连接数据库”填写连接信息。默认 OFF 构建保留禁用分支；真实数据库连接/写入不属于本轮直播交付验证，详见 USAGE 8。
 
 ---
 
@@ -1080,76 +684,28 @@ window.connectDatabase("127.0.0.1", "root", "你的密码", "media_center");
 
 ### 8.2 实际线程模型（Qt 版本）
 
-```
-Qt 主线程                              播放线程 (playbackThread)
-│                                      │
-├─ QApplication 事件循环               ├─ av_read_frame() → 读取 AVPacket
-├─ 处理鼠标/键盘/菜单事件              ├─ avcodec_send_packet() → 发送给解码器
-├─ paintGL() → 渲染 OpenGL 帧          ├─ avcodec_receive_frame() → 获取 AVFrame
-├─ update() 触发重绘                   ├─ 如果是音频帧：
-│                                      │     swr_convert() → 重采样
-│                                      │     atempo filter → 变速（可选）
-│                                      │     audio_output_->playPCM() → WASAPI
-│                                      │     推送 spectrum 给 AudioVisualizer
-│                                      ├─ 如果是视频帧：
-│                                      │     sws_scale() → YUV→RGB
-│                                      │     video_widget_->setVideoFrame() → 存入缓冲
-│                                      └─ 根据 pts 计算 sleep 时间 → 帧率控制
-```
+GUI 负责命令、按值快照和 OpenGL。常驻 supervisor 独占格式上下文、输入打开/读包/seek/关闭及恢复调度；每次连接的音频/视频 worker 消费各自队列。音频线程独占 WASAPI 设备及其 COM 生命周期，视频线程只提交带标签的 CPU 帧数据，实际 GL 调用在 GUI 中执行。
 
 ### 8.3 线程安全的 UI 更新
 
-**Qt 规定：只能在主线程操作 GUI 控件。**
+`MainWindow::updatePlaybackInfo()` 用 GUI 定时器读取 `getPlaybackSnapshot()` 并更新控件。worker 的媒体输出经线程安全的 `VideoWidget` 接口核对标签并存储，GUI 再绘制；转码等跨线程 GUI 通知使用 `QMetaObject::invokeMethod(..., Qt::QueuedConnection)`，回调也核对任务/关闭状态。不要从后台直接操作按钮或跨线程读取解码器元信息。
 
-跨线程更新 UI 的正确方式：
+### 8.4 命令锁、解码锁和等待
 
-```cpp
-// ❌ 错误：直接在子线程修改按钮文字
-btn_play_->setText("⏸");  // 可能崩溃！
+- `snapshot_mutex_` 保护当前/待执行命令、取消对象、快照及当前标签；GUI 在锁内只发布状态，不等网络或 worker。
+- `codec_mutex_` 串行化 codec 解码、flush 和刷新。阻塞 `av_read_frame()` 不持此锁，让音频继续消费已缓存的包；解码输出也不长时间占用它。
+- PacketQueue 的 mutex 保护队列引用和统计，条件变量等待会释放队列锁。生产者/消费者在出队、reset、abort 时唤醒；未来点播回压等待前也释放快照锁，当前公共入口尚未开放点播。
+- supervisor 的 `command_changed_` 和恢复等待对象用于可取消等待。先发布/取消再通知，谓词避免遗漏唤醒；不使用递归生命周期锁或 detached 播放加载线程。
 
-// ✅ 正确：使用 QMetaObject::invokeMethod 回到主线程
-QMetaObject::invokeMethod(this, [this]() {
-    btn_play_->setText("⏸");
-    statusBar()->showMessage("正在播放: xxx");
-}, Qt::QueuedConnection);
-```
+### 8.5 输出标签与取消顺序
 
-### 8.4 生命周期互斥 —— 为什么用递归锁
+请求号拒绝被新命令替代的结果；连接尝试号隔离自动恢复前后的资源；代次隔离本地 seek/切速前后的包、PCM 和视频。`VideoWidget::setPlaybackEpoch()` 立即改变可接受的输出归属；静态留帧只是历史，旧代帧不能重新成为当前连接输出。
 
-`PlayerController` 的三个方法都需要加锁：
+新请求/停止在命令锁内取消 `MediaIoControl` 和 `RecoveryWait`，并 abort 队列唤醒等待者。FFmpeg 中断回调读取原子取消/期限，使打开、探测、读取返回；退避通过条件变量立即取消。后台置 worker 退出条件、abort 队列，在快照锁外 join worker，音频线程析构设备和 COM，之后 supervisor 关闭输入；新连接只能在旧资源退出后打开。
 
-```cpp
-bool PlayerController::loadFile(const std::string& filename) {
-    std::lock_guard<std::recursive_mutex> lock(lifecycle_mutex_);
-    stop();  // stop() 内部也要加同一把锁！
-    // ... 打开新文件
-}
-```
+### 8.6 关窗与资源所有权
 
-如果用 `std::mutex`，`loadFile()` 持有锁后调用 `stop()`，`stop()` 再尝试加同一把锁 → **死锁**。
-
-`std::recursive_mutex` 允许**同一线程多次加锁**，完美解决此问题。
-
-### 8.5 三道关卡防止并发冲突
-
-
-| 关卡  | 位置                                     | 作用                  | 机制                                      |
-| --- | -------------------------------------- | ------------------- | --------------------------------------- |
-| 第1道 | `MainWindow::requestLoadAndPlay()`     | 防止 UI 层快速切换产生并发加载请求 | `std::atomic<int> load_request_id_`     |
-| 第2道 | `PlayerController::loadFile/play/stop` | 防止生命周期方法被多线程同时调用    | `std::recursive_mutex lifecycle_mutex_` |
-| 第3道 | `PlayerController::playbackThread()`   | 防止旧线程在新文件加载后继续运行    | `std::atomic<int> session_id_`          |
-
-
-### 8.6 同步机制对比
-
-
-| 机制                          | 适用场景         | 代码中示例                                | 注意事项                        |
-| --------------------------- | ------------ | ------------------------------------ | --------------------------- |
-| `std::atomic<bool/int>`     | 简单标志位，无需复杂同步 | `playing_`, `paused_`, `session_id_` | 适合读多写少，无需锁开销                |
-| `std::mutex`                | 临界区保护        | `seek_mutex_`, `load_mutex_`         | 注意死锁，尽量缩小锁范围                |
-| `std::recursive_mutex`      | 同线程需要重复加锁    | `lifecycle_mutex_`                   | 性能略低于普通 mutex，仅在必须时使用       |
-| `QMetaObject::invokeMethod` | 跨线程更新 Qt GUI | `MainWindow` 中的状态栏/按钮更新              | 必须指定 `Qt::QueuedConnection` |
-
+`closeEvent()` 先拒绝新操作，调用 `requestShutdown()`、转码取消和所属对话框拒绝逻辑，暂不销毁窗口。GUI 事件循环继续运行，`finishCloseWhenReady()` 等待后台完成标记及对话框退出，再接受关闭。控制器析构/`shutdown()` 最终 join supervisor，确保后台不再访问控件；GUI 的 COM scope 在窗口和 QApplication 析构后释放。不能在持有快照锁时 join，也不能只隐藏窗口就释放后台仍在使用的对象。
 
 ---
 
@@ -1208,7 +764,7 @@ transcoder.transcode(
 | `无法打开 avcodec.h`                | FFmpeg头文件路径未配置   | 检查 `vcxproj` → `AdditionalIncludeDirectories`                 |
 | `无法解析的外部符号 avformat_open_input` | FFmpeg lib 未链接   | 检查 `AdditionalDependencies` 添加 `avcodec.lib;avformat.lib;...` |
 | `glewInit失败`                    | GLEW DLL 不在 PATH | 复制 `glew32.dll` 到 exe 目录                                      |
-| Qt 相关编译错误                       | Qt 版本/路径不匹配      | 确认 Qt 6.11 MSVC2022 64-bit，检查 `QTDIR` 环境变量                    |
+| Qt 相关编译错误 | Qt 版本/路径或 ABI 不匹配 | 本机为 Qt 6.11 MinGW x64，核对编译器与 `MEDIASTUDIO_QT_ROOT`，不混用 MSVC 依赖 |
 
 
 ### 10.2 运行时 DLL 清单
@@ -1232,30 +788,15 @@ Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6OpenGLWidgets.dll                   
 3. 用 `av_log_set_level(AV_LOG_DEBUG)` 查看 FFmpeg 内部日志，观察 filter 是否报错。
 4. 在 `1.0x` 时 bypass filter，确认原路径是否正常；若正常则说明问题在 filter 链路。
 
-**学到的知识**：`atempo` 只接受 `AV_SAMPLE_FMT_FLT` 或 `AV_SAMPLE_FMT_FLTP`，如果输入 `S16` 会导致格式不匹配。
+**本项目处理**：滤镜输入配置为浮点采样，需与交给滤镜的实际采样格式一致；不把项目选择的格式写成 FFmpeg 所有版本唯一支持的格式。
 
 ### 10.4 切换视频后播放卡顿（1-2 fps）
 
-**排查步骤**：
-
-1. **定位卡顿层级**：是解码慢？还是渲染慢？在 `playbackThread` 中加入计时日志。
-2. **检查并发**：在 `loadFile` 入口处打印线程 ID，确认是否有多个线程同时调用。
-3. **检查旧线程是否退出**：`stop()` 是否真正 `join()` 了旧线程？`session_id_` 是否生效？
-4. **检查音频端点状态**：`AudioOutput` 是否残留了旧文件的采样率/声道数？
-5. **尝试控制变量**：先禁用音频（注释掉 `audio_output_->playPCM()`），若只播视频不卡，则问题在音频链路。
-
-**学到的知识**：WASAPI 共享模式下的 `IAudioClient` 对格式变化敏感，切换文件时可能需要重新初始化。
+先用快照区分提交/解码 FPS、输出龄、A/V diff、队列和当前 padding。再核对请求/连接/代次是否匹配、旧 worker 是否在 supervisor 开新连接前退出、读包是否错误地持有 codec 锁、音频设备格式和初始化结果是否属于当前连接。隔离实验放在项目外的诊断副本，保留失败数据，不把注释掉输出后的通过直接当作产品修复。
 
 ### 10.5 必须手动 pause/play 才能恢复
 
-**排查步骤**：
-
-1. 对比 "正常播放" 和 "卡顿播放" 时的 `PlayerController` 状态变量（`playing_`, `paused_`, `stop_requested_`）。
-2. 检查 `playbackThread` 的 `while` 循环条件是否意外提前退出或进入死循环。
-3. 在 `pause()` 和 `play()` 中加入状态打印，观察状态机是否进入异常状态。
-4. 考虑时间戳问题：新文件的 `pts` 基准是否从 0 开始？如果 `pts` 跳变，帧率控制 sleep 可能计算为负数或极大值。
-
-**学到的知识**：FFmpeg 不同文件的 `pts` 不一定从 0 开始，必须用 `av_q2d(time_base)` 正确转换。
+区分本地暂停与直播暂停：前者保留位置，后者主动断开，继续是新请求。检查 `PlaybackSnapshot` 的 state、完整标签、last_error、输出龄及恢复预算，判断是仍在退避、轨道失活、队列 Full 还是已耗尽预算。手动重接成功不等于原故障根因已经修复；时间戳按真实 time_base 解释，不能假定都从零开始。
 
 ### 10.6 调试技巧速查
 
@@ -1264,8 +805,8 @@ Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6OpenGLWidgets.dll                   
 | ----------- | --------------------------------------------------------------- | ---------------- |
 | FFmpeg 详细日志 | `av_log_set_level(AV_LOG_DEBUG)`                                | 解码器/filter 初始化失败 |
 | 播放线程 FPS 计数 | 每 1 秒打印已解码帧数                                                    | 量化卡顿程度，区分解码/渲染瓶颈 |
-| 状态机打印       | 在 `play/pause/stop/loadFile` 中输出 `playing_/paused_/session_id_` | 状态机异常            |
-| 音频隔离测试      | 注释掉 `playPCM()` 调用                                              | 确认问题是否由音频引起      |
+| 状态机记录 | 按值快照的 state、完整标签、last_error、恢复预算 | 命令或恢复状态异常 |
+| 音频隔离实验 | 项目外诊断副本，区分设备初始化、提交和消费 | 定位音频链路，不冒充产品修复 |
 | OpenGL 错误检查 | 关键 GL 调用后加 `glGetError()`                                       | 纹理上传失败、着色器编译失败   |
 | Qt 信号槽日志    | 重写 `event()` 或连接 `qDebug()`                                     | UI 事件丢失或重复触发     |
 
@@ -1296,9 +837,9 @@ Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6OpenGLWidgets.dll                   
 | `QApplication`              | Qt 应用程序入口，事件循环        | `main.cpp` 中创建                              |
 | `QMainWindow`               | 主窗口，含菜单栏/工具栏/状态栏/停靠窗口 | `MainWindow` 继承                             |
 | `QOpenGLWidget`             | 带 OpenGL 上下文的 QWidget | `VideoWidget` 继承，用于渲染视频                     |
-| `QTimer`                    | 定时器，触发周期性事件           | `VideoWidget` 中 16ms 触发 `update()` 实现 60fps |
+| `QTimer` | 定时刷新 | 请求重绘/更新快照，周期不等于实际屏幕 FPS |
 | `QMetaObject::invokeMethod` | 跨线程调用槽函数              | `MainWindow` 中子线程更新 UI                      |
-| `QThread` / `std::thread`   | 多线程                   | `MainWindow` 用 `std::thread(detach)` 做异步加载  |
+| `std::thread` | 可 join 的后台任务 | supervisor、连接内音视频 worker、转码任务 |
 
 
 ### 11.3 OpenGL 核心对象
@@ -1320,8 +861,8 @@ Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6OpenGLWidgets.dll                   
 
 | 模式   | 本项目应用                                       | 解决的问题               |
 | ---- | ------------------------------------------- | ------------------- |
-| 请求去重 | `load_request_id_` + `requestLoadAndPlay()` | 连续切换媒体时避免旧加载结果覆盖新请求 |
-| 单例   | `sql::mysql::get_mysql_driver_instance()`   | MySQL 驱动全局唯一        |
+| 标签隔离 | request / connection_attempt / generation | 拒绝被新操作替代的包、帧和统计 |
+| 作用域资源 | WASAPI/COM、FFmpeg packet/frame、可 join 线程 | 资源在所属线程及明确生命周期内释放 |
 | 状态机  | `PlayerController` (playing/paused/stopped) | 播放生命周期管理            |
-| 命令队列 | `MainWindow::requestLoadAndPlay()`          | 异步操作序列化、去重          |
+| 合并命令 | requestOpen + pending_open_ + supervisorLoop | 新请求优先，旧连接收尾后再打开 |
 | 观察者  | Qt 信号槽机制                                    | UI 与逻辑解耦            |
