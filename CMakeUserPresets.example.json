@@ -1,0 +1,51 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "local-sdk",
+      "hidden": true,
+      "environment": {
+        "PATH": "C:/SDK/Qt/Tools/mingw1310_64/bin;$penv{PATH}"
+      },
+      "cacheVariables": {
+        "CMAKE_MAKE_PROGRAM": "C:/SDK/Qt/Tools/Ninja/ninja.exe",
+        "CMAKE_C_COMPILER": "C:/SDK/Qt/Tools/mingw1310_64/bin/gcc.exe",
+        "CMAKE_CXX_COMPILER": "C:/SDK/Qt/Tools/mingw1310_64/bin/g++.exe",
+        "MEDIASTUDIO_QT_ROOT": "C:/SDK/Qt/6.11.0/mingw_64",
+        "MEDIASTUDIO_FFMPEG_ROOT": "C:/SDK/ffmpeg",
+        "MEDIASTUDIO_GLEW_ROOT": "C:/SDK/glew",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "mingw-release-local",
+      "displayName": "MinGW Release (Local)",
+      "inherits": ["local-sdk", "mingw-release"],
+      "binaryDir": "${sourceDir}/build/mingw-release-local"
+    },
+    {
+      "name": "mingw-debug-local",
+      "displayName": "MinGW Debug (Local)",
+      "inherits": ["local-sdk", "mingw-debug"],
+      "binaryDir": "${sourceDir}/build/mingw-debug-local"
+    }
+  ],
+  "buildPresets": [
+    {"name": "mingw-release-local", "configurePreset": "mingw-release-local"},
+    {"name": "mingw-debug-local", "configurePreset": "mingw-debug-local"}
+  ],
+  "testPresets": [
+    {
+      "name": "mingw-release-local",
+      "configurePreset": "mingw-release-local",
+      "output": {"outputOnFailure": true},
+      "execution": {"jobs": 2, "noTestsAction": "error"}
+    },
+    {
+      "name": "mingw-debug-local",
+      "configurePreset": "mingw-debug-local",
+      "output": {"outputOnFailure": true},
+      "execution": {"jobs": 2, "noTestsAction": "error"}
+    }
+  ]
+}
