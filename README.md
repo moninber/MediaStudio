@@ -6,7 +6,7 @@ C++17 · Qt 6 · FFmpeg · OpenGL · WASAPI
 
 [功能与预览](#功能与预览) · [工程设计](#工程设计) · [快速开始](#快速开始) · [验证与兼容性](#验证与兼容性) · [文档](#文档)
 
-MediaStudio 将本地文件播放、网络直播、GPU 视频特效和音频频谱整合在同一桌面界面中。本版本以 **本地播放 + RTSP / RTMP / SRT 直播** 为完整交付范围，适合作为 C++ 音视频与桌面开发的项目展示。
+MediaStudio 将本地文件播放、网络直播、GPU 视频特效和音频频谱整合在同一桌面界面中。
 
 ![MediaStudio 本地播放](assets/screenshots/main-window.png)
 
